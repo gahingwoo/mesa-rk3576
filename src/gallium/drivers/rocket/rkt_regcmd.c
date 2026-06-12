@@ -152,6 +152,36 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
                               CNA_S_POINTER_EXECUTER_PP_EN(1) |
                               CNA_S_POINTER_POINTER_PP_EN(1));
 
+   /*
+    * The CONV_CON1 write above flipped POINTER 0→1; the geometry registers
+    * (CONV_CON2/3, DATA_SIZE*, WEIGHT_SIZE*) that follow it therefore land in
+    * Group 1 (the non-executing group).  CBUF_CON0 then flips back 1→0 and
+    * the re-arm above confirms POINTER=0 (Group 0 = execution group).
+    * Re-emit the geometry registers now so Group 0 has valid input dimensions;
+    * without this CNA uses the reset-default DATAIN_HEIGHT (≈1) and stalls
+    * after loading one input row (dt_rd_top stuck at 0xe00).
+    */
+   EMIT(REG_CNA_CONV_CON2,
+        CNA_CONV_CON2_FEATURE_GRAINS(50 + task->stride_y + 1));
+   EMIT(REG_CNA_CONV_CON3, CNA_CONV_CON3_CONV_X_STRIDE(task->stride_x) |
+                              CNA_CONV_CON3_CONV_Y_STRIDE(task->stride_y));
+   EMIT(REG_CNA_DATA_SIZE0,
+        CNA_DATA_SIZE0_DATAIN_WIDTH(task->input_width) |
+           CNA_DATA_SIZE0_DATAIN_HEIGHT(task->input_height));
+   EMIT(REG_CNA_DATA_SIZE1,
+        CNA_DATA_SIZE1_DATAIN_CHANNEL_REAL(task->input_channels_real - 1) |
+           CNA_DATA_SIZE1_DATAIN_CHANNEL(task->input_channels));
+   EMIT(REG_CNA_DATA_SIZE2, CNA_DATA_SIZE2_DATAOUT_WIDTH(task->output_width));
+   EMIT(REG_CNA_DATA_SIZE3, CNA_DATA_SIZE3_DATAOUT_ATOMICS(task->atomic_count));
+   EMIT(REG_CNA_WEIGHT_SIZE0, task->weights_width * task->weights_height *
+                                 task->input_channels * task->weights_kernels);
+   EMIT(REG_CNA_WEIGHT_SIZE1,
+        task->weights_width * task->weights_height * task->input_channels);
+   EMIT(REG_CNA_WEIGHT_SIZE2,
+        CNA_WEIGHT_SIZE2_WEIGHT_WIDTH(task->weights_width) |
+           CNA_WEIGHT_SIZE2_WEIGHT_HEIGHT(task->weights_height) |
+           CNA_WEIGHT_SIZE2_WEIGHT_KERNELS(task->weights_kernels));
+
    EMIT(REG_CNA_CBUF_CON1, CNA_CBUF_CON1_DATA_ENTRIES(task->input_data_entries));
 
    if (task->input_channels_real == 1) {
