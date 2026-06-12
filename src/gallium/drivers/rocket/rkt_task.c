@@ -74,10 +74,10 @@ calc_explicit_padding(const struct rkt_operation *operation,
          MAX2((operation->output_height - 1) * operation->stride +
                  operation->weights_height - operation->input_height,
               0);
-      *pad_left = pad_along_height / 2;
-      *pad_right = pad_along_height - *pad_left;
-      *pad_top = pad_along_width / 2;
-      *pad_bottom = pad_along_width - *pad_top;
+      *pad_left = pad_along_width / 2;
+      *pad_right = pad_along_width - *pad_left;
+      *pad_top = pad_along_height / 2;
+      *pad_bottom = pad_along_height - *pad_top;
    } else {
       *pad_left = 0;
       *pad_right = 0;
@@ -137,9 +137,9 @@ fill_task(struct rkt_ml_subgraph *subgraph,
          task->input_surface_stride =
             (float)task->input_line_stride * (((float)task->input_height) - 1);
    } else {
-      task->input_line_stride = calc_line_stride(operation->input_width) / 4;
+      task->input_line_stride = calc_line_stride(operation->input_width) / FEATURE_ATOMIC_SIZE;
       task->input_surface_stride =
-         (float)task->input_line_stride * (((float)task->input_height / 4) - 1);
+         (float)task->input_line_stride * (((float)task->input_height) - 1);
    }
 
    if (task->input_width == 8 &&
@@ -172,7 +172,15 @@ fill_task(struct rkt_ml_subgraph *subgraph,
    else
       task->weights_kernels = ALIGN(operation->output_channels, 2);
 
-   task->surfaces_per_row = task->output_width * task->output_height * 2;
+   /*
+    * DPU_SURFACE_ADD stores the stride between output surfaces in units of
+    * 16 bytes (ATOMIC_K_SIZE).  One surface covers output_width × output_height
+    * pixels × ATOMIC_K_SIZE bytes = output_width × output_height atoms.
+    * The previous formula included an extra ×2 which produced a 2× surface
+    * stride, causing DPU to address the wrong memory locations on write-back.
+    * DST_SURF_STRIDE uses the same W×H formula with no extra multiplier.
+    */
+   task->surfaces_per_row = task->output_width * task->output_height;
    if (operation->depthwise)
       task->surfaces_per_row *= 2;
 }
@@ -214,6 +222,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
       fill_task(subgraph, operation, &task);
       task.input_banks = input_banks_required;
       task.weights_banks = CBUF_BANKS - task.input_banks;
+      task.input_data_entries = task.input_banks * CBUF_ENTRIES_PER_BANK;
       task.input_height = operation->input_height;
 
       task.pad_top = pad_top;
@@ -346,6 +355,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
 
       cur_task->input_banks = available_input_banks;
       cur_task->weights_banks = available_weights_banks;
+      cur_task->input_data_entries = cur_task->input_banks * CBUF_ENTRIES_PER_BANK;
 
       output_height_processed += cur_task->output_height;
    }

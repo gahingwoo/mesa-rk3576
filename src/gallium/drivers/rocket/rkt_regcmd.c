@@ -41,6 +41,39 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    unsigned weights_zero_point = task->weights_zero_point;
    unsigned offset = output_zero_point - 0x80;
 
+   /*
+    * Arm each sub-unit's ping-pong executer from inside the command stream, as
+    * the vendor BSP does at the very top of its regcmd. mesa relied on the
+    * kernel CPU-writing S_POINTER before submit, but the executer "engaged"
+    * bit (S_POINTER bit16) is HW-set only when the PC writes these into the
+    * *active* ping-pong group in-stream — a CPU write at submit time lands in
+    * the inactive group. Without this, RDMA engages but CNA/CORE/DPU never do
+    * (dt_wr stays 0). 0x1e = 0xe | POINTER_PP_CLEAR: the CLEAR pulse resets
+    * the PP state machine so both groups are in "post-completion IDLE" before
+    * the first job.  Without CLEAR, group 0 is queued PENDING but waits for
+    * group 1 (consumer) to have completed at least once — it never has at cold
+    * boot, causing an indefinite deadlock (CNA STATUS_0=PENDING forever,
+    * dt_rd_top stuck at one row).  POINTER_PP_CLEAR self-clears after the
+    * reset; all subsequent re-arm writes use 0xe (no CLEAR needed).
+    */
+   EMIT(REG_CNA_S_POINTER, CNA_S_POINTER_POINTER_PP_MODE(1) |
+                              CNA_S_POINTER_EXECUTER_PP_EN(1) |
+                              CNA_S_POINTER_POINTER_PP_EN(1) |
+                              CNA_S_POINTER_POINTER_PP_CLEAR(1));
+   EMIT(REG_CORE_S_POINTER, CORE_S_POINTER_POINTER_PP_MODE(1) |
+                               CORE_S_POINTER_EXECUTER_PP_EN(1) |
+                               CORE_S_POINTER_POINTER_PP_EN(1) |
+                               CORE_S_POINTER_POINTER_PP_CLEAR(1));
+   EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
+                              DPU_S_POINTER_EXECUTER_PP_EN(1) |
+                              DPU_S_POINTER_POINTER_PP_EN(1) |
+                              DPU_S_POINTER_POINTER_PP_CLEAR(1));
+   EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
+        DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
+           DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
+           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1) |
+           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_CLEAR(1));
+
    uint32_t con0 = CNA_CBUF_CON0_WEIGHT_BANK(task->weights_banks) |
                    CNA_CBUF_CON0_DATA_BANK(task->input_banks);
    if (task_num > 0 && operation->reuse_weights_cbuf)
@@ -62,6 +95,17 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_CNA_CONV_CON1, con1);
 
+   /*
+    * Re-arm CNA, DPU, and DPU_RDMA S_POINTER after the initial CNA register
+    * block.  Writing CNA_CBUF_CON0 / DCOMP / CONV_CON1 resets the ping-pong
+    * POINTER for CNA, DPU, and DPU_RDMA from group 0 to group 1; without
+    * re-arming here all subsequent CNA config writes land in the unarmed
+    * group 1, CNA never engages (dt_rd_top stuck at one row), and the entire
+    * pipeline stalls.  Vendor BSP re-arms all three units at this point.
+    */
+   EMIT(REG_CNA_S_POINTER, CNA_S_POINTER_POINTER_PP_MODE(1) |
+                              CNA_S_POINTER_EXECUTER_PP_EN(1) |
+                              CNA_S_POINTER_POINTER_PP_EN(1));
    EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
                               DPU_S_POINTER_EXECUTER_PP_EN(1) |
                               DPU_S_POINTER_POINTER_PP_EN(1));
@@ -70,6 +114,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
            DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
            DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
    EMIT(REG_CNA_CONV_CON1, con1);
+
    EMIT(REG_CNA_CONV_CON2,
         CNA_CONV_CON2_FEATURE_GRAINS(
            50 + task->stride_y + 1)); /* Magic: Seems to pass the most tests */
@@ -95,6 +140,17 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
            CNA_WEIGHT_SIZE2_WEIGHT_KERNELS(task->weights_kernels));
 
    EMIT(REG_CNA_CBUF_CON0, con0);
+
+   /*
+    * Re-arm CNA S_POINTER again: the second CNA_CBUF_CON0 write above has the
+    * same side-effect as the first — it flips POINTER 0→1 once more.  Without
+    * this re-arm, all remaining CNA config (CBUF_CON1, CVT, FC, DMA, DCOMP …)
+    * lands in the unarmed group 1, op_en still targets group 1, and CNA never
+    * engages (dt_rd_top stuck at one row).
+    */
+   EMIT(REG_CNA_S_POINTER, CNA_S_POINTER_POINTER_PP_MODE(1) |
+                              CNA_S_POINTER_EXECUTER_PP_EN(1) |
+                              CNA_S_POINTER_POINTER_PP_EN(1));
 
    EMIT(REG_CNA_CBUF_CON1, CNA_CBUF_CON1_DATA_ENTRIES(task->input_data_entries));
 
@@ -189,7 +245,25 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_CNA_PAD_CON1, pad_con1);
 
-   uint32_t misc_cfg = CORE_MISC_CFG_QD_EN(1);
+   /*
+    * Un-gate the CORE MAC array. The vendor BSP writes MAC_GATING = 0
+    * (SLCG_OP_EN = 0, second-level clock gating off) before MISC_CFG; mainline
+    * mesa never writes it, so the MAC stays at its gated reset value and the
+    * conv core reads weights + the first window but never produces output
+    * (dt_wr_core = 0). The external CBUF clocks being on isn't enough — this is
+    * the per-unit SLCG inside the core block.
+    */
+   EMIT(REG_CORE_MAC_GATING, 0);
+
+   /*
+    * Match the BSP CORE_MISC_CFG: SOFT_GATING(28) plus the two fields the
+    * register XML still calls RESERVED_0/RESERVED_2 (the BSP sets them to 2/9).
+    * mesa only set QD_EN, leaving the core soft-gated.
+    */
+   uint32_t misc_cfg = CORE_MISC_CFG_QD_EN(1) |
+                       CORE_MISC_CFG_SOFT_GATING(28) |
+                       CORE_MISC_CFG_RESERVED_0(2) |
+                       CORE_MISC_CFG_RESERVED_2(9);
    if (operation->depthwise)
       misc_cfg |= CORE_MISC_CFG_DW_EN(1);
 
@@ -203,8 +277,36 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
         CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(operation->truncate_bits));
    emit_raw(regs, CORE | 0x1, 0x3030, 0);
 
+   /*
+    * Re-arm CORE S_POINTER after CORE_MAC_GATING / MISC_CFG writes.
+    * These writes flip CORE's ping-pong POINTER from group 0 to group 1;
+    * without this re-arm op_en targets the unarmed group and CORE never
+    * engages (dt_wr_core stays 0, DPU has no CBUF input, output = zeros).
+    */
+   EMIT(REG_CORE_S_POINTER, CORE_S_POINTER_POINTER_PP_MODE(1) |
+                               CORE_S_POINTER_EXECUTER_PP_EN(1) |
+                               CORE_S_POINTER_POINTER_PP_EN(1));
+
+   /*
+    * Re-arm DPU and DPU_RDMA S_POINTER before their config blocks.  The
+    * second CNA_CBUF_CON0 write (entry [21] in the stream) has the same
+    * side-effect as the first: it flips POINTER 0→1 for CNA, DPU, and
+    * DPU_RDMA simultaneously.  Edit-C re-armed CNA only; DPU and DPU_RDMA
+    * have been at POINTER=1 since then.  Without these re-arms, all DPU
+    * and DPU_RDMA config writes below go to group 1, but OP_EN fires
+    * group 0 (the HW-active group), so DPU/RDMA execute with stale
+    * uninitialized registers and produce no output.
+    */
+   EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
+                              DPU_S_POINTER_EXECUTER_PP_EN(1) |
+                              DPU_S_POINTER_POINTER_PP_EN(1));
+   EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
+        DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
+           DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
+           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
+
    uint32_t feat_mode_cfg =
-      DPU_FEATURE_MODE_CFG_BURST_LEN(15) | DPU_FEATURE_MODE_CFG_OUTPUT_MODE(2);
+      DPU_FEATURE_MODE_CFG_BURST_LEN(2) | DPU_FEATURE_MODE_CFG_OUTPUT_MODE(4);
    if (operation->depthwise)
       feat_mode_cfg |= DPU_FEATURE_MODE_CFG_CONV_MODE(3);
 
@@ -244,7 +346,8 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_DPU_BS_OW_OP, DPU_BS_OW_OP_OW_OP(0x80 - weights_zero_point));
 
    EMIT(REG_DPU_WDMA_SIZE_0,
-        DPU_WDMA_SIZE_0_CHANNEL_WDMA(task->output_channels - 1));
+        DPU_WDMA_SIZE_0_CHANNEL_WDMA(task->output_channels - 1) |
+        DPU_WDMA_SIZE_0_SIZE_C_WDMA(task->output_channels / ATOMIC_K_SIZE - 1));
    EMIT(REG_DPU_WDMA_SIZE_1,
         DPU_WDMA_SIZE_1_HEIGHT_WDMA(task->output_height - 1) |
            DPU_WDMA_SIZE_1_WIDTH_WDMA(task->output_width - 1));
@@ -525,10 +628,16 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    /* TRM: before op_en, 64'h0041_xxxx_xxxx_xxxx must be set. */
    util_dynarray_append(regs, uint64_t, 0x0041000000000000);
 
-   /* TRM: 64'h0081_0000_007f_0008 will set each block's op_en(CNA, CORE, ...,
-    * PPU_RDMA). */
-   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE,
-            PC_OPERATION_ENABLE_RESERVED_0(14) | PC_OPERATION_ENABLE_OP_EN(1));
+   /*
+    * TRM: 64'h0081_0000_007f_0008 sets each sub-unit's op_en (CNA, CMAC, CORE,
+    * DPU, DPU_RDMA, PPU, PPU_RDMA) via the broadcast target 0x81 — the value
+    * 0x7f is a per-sub-unit enable bitmask. The previous 0x1d
+    * (RESERVED_0(14)|OP_EN(1)) only set bits 0,2,3,4 and left bit1 clear, so the
+    * MAC/CMAC stage never engaged: CORE read weights+first window but produced
+    * no output (dt_wr_core=0), starving the DPU write-back (dt_wr_top=0). Use
+    * the documented 0x7f so all sub-units arm.
+    */
+   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x7f);
 }
 
 void
