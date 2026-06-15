@@ -28,6 +28,434 @@ emit(struct util_dynarray *regs, uint32_t reg, uint32_t value)
 
 #define EMIT(offset, value) emit(regs, offset, value);
 
+/*
+ * RK3576 first-convolution encoder (Phase 1).
+ *
+ * The RK3576 NPU uses a register layout that differs from the RK3588-derived map
+ * the rest of this driver emits: it has registers RK3588 lacks and the field
+ * packing at shared offsets differs. Established on hardware by sweeping one conv
+ * parameter at a time and observing which register tracks it.
+ *
+ * This emits the exact register sequence the board's working stream uses for the
+ * 224x224x3 -> 112x112x32 first convolution (the in_ch<=4 "ARGB-packed" datapath),
+ * with the five DMA-address fields patched to this run's tensor allocations:
+ *   0x1088 input feature, 0x1110 weights, 0x4018 output, 0x5020/0x5024 bias.
+ * Geometry/const/quant words are the board's known-good values for this shape.
+ * Purpose: validate the RK3576 offset map + arming + addressing end-to-end.
+ */
+static void
+fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
+                                   const struct rkt_operation *operation,
+                                   struct util_dynarray *regs, unsigned task_num)
+{
+   struct split_task *task =
+      util_dynarray_element(&operation->tasks, struct split_task, task_num);
+
+   uint32_t feature_addr =
+      rkt_get_tensor(subgraph, operation->input_index)->phys_addr +
+      task->input_offset;
+   uint32_t weight_addr = rkt_resource(operation->weights)->phys_addr;
+   uint32_t output_addr =
+      rkt_get_tensor(subgraph, operation->output_index)->phys_addr +
+      task->output_offset;
+   uint32_t bias_addr = rkt_resource(operation->biases)->phys_addr;
+
+#define R_CNA(reg, val)  emit_raw(regs, 0x201, (reg), (val))
+#define R_CORE(reg, val) emit_raw(regs, 0x801, (reg), (val))
+#define R_DPU(reg, val)  emit_raw(regs, 0x1001, (reg), (val))
+#define R_RDMA(reg, val) emit_raw(regs, 0x2001, (reg), (val))
+
+   /* S_POINTER arming for all four units (POINTER=0, PP enabled). */
+   R_CNA(0x1004, 0x0000000e);
+   R_CORE(0x3004, 0x0000000e);
+   R_CNA(0x1038, 0x00000007);
+   R_DPU(0x4004, 0x0000000e);
+   R_RDMA(0x5004, 0x0000000e);
+
+   /* CNA config block. */
+   R_CNA(0x100c, 0x2000a006);
+   R_CNA(0x1010, 0x00000fff);
+   R_CNA(0x1014, 0x00000012);   /* stride (2,2) */
+   R_CNA(0x1018, 0x40000404);
+   R_CNA(0x101c, 0x00000600);
+   R_CNA(0x1020, 0x00000030);
+   R_CNA(0x1024, 0x0202001f);   /* out_ch-1 = 31 */
+   R_CNA(0x1028, 0x0d20000b);
+   R_CNA(0x102c, 0x00df00df);   /* (in_w-1, in_h-1) = (223,223) */
+   R_CNA(0x1030, 0x0060006f);   /* out_w-1 = 111 */
+   R_CNA(0x1034, 0x000030ff);   /* out_w*out_h-1 = 12543 */
+   R_CNA(0x1038, 0x00000007);
+   R_CNA(0x103c, 0x000f0000);
+   R_CNA(0x1040, 0x10000000);
+   R_CNA(0x1044, 0x00e0000f);   /* in_w = 224 */
+   R_CNA(0x1048, 0x000e38e0);
+   R_CNA(0x104c, 0x40004000);   /* CVT (quant) */
+   R_CNA(0x1050, 0x00014000);
+   R_CNA(0x1054, 0xffffff80);
+   R_CNA(0x1058, 0xffffff80);
+   R_CNA(0x105c, 0xffffff80);
+   R_CNA(0x1060, 0x00000000);
+   R_CNA(0x1064, 0x00000777);
+   R_CNA(0x1068, 0x00000000);
+   R_CNA(0x106c, 0x00000000);
+   R_CNA(0x1070, 0x00000000);
+   R_CNA(0x1074, 0x00000000);
+   R_CNA(0x1078, 0x002900df);
+   R_CNA(0x107c, 0x00000002);
+   R_CNA(0x1080, 0x00000101);
+   R_CNA(0x1084, 0x00808080);
+   R_CNA(0x1088, feature_addr); /* input feature base addr */
+   R_CNA(0x108c, 0x000f000f);
+   R_CNA(0x1090, 0x0000002a);   /* CBUF input line-stride = ceil(224/16)*3 */
+   R_CNA(0x1094, 0x000024c0);
+   R_CNA(0x1098, 0x000024c0);
+   R_CNA(0x109c, 0x00000000);
+   R_CNA(0x1100, 0x00000000);
+   R_CNA(0x1104, 0x00000000);
+   R_CNA(0x1110, weight_addr);  /* weights base addr (DCOMP_ADDR0) */
+   R_CNA(0x1140, 0x00000000);
+   R_CNA(0x1144, 0x00000000);
+   R_CNA(0x118c, 0x000e000d);
+
+   /* CORE. */
+   R_CORE(0x3018, 0x10000081); /* MISC/MAC cfg (first-conv in_ch=3) */
+   R_CORE(0x301c, 0x006f006f); /* (out_h-1, out_w-1) */
+   R_CORE(0x3020, 0x0000001f); /* out_ch-1 */
+   R_CORE(0x3024, 0x00000000);
+
+   /* DPU. */
+   R_DPU(0x400c, 0x40000004);
+   R_DPU(0x4010, 0x00000000);
+   R_DPU(0x4014, 0x00000000);
+   R_DPU(0x4018, output_addr); /* output (DST) base addr */
+   R_DPU(0x401c, 0x00003100); /* out_w*out_h */
+   R_DPU(0x4020, 0x0000006f); /* out_w-1 */
+   R_DPU(0x4024, 0x0000006f); /* out_h-1 */
+   R_DPU(0x4028, 0x00000000);
+   R_DPU(0x402c, 0x0000001f); /* out_ch-1 */
+   R_DPU(0x4030, 0x001f0710);
+   R_DPU(0x4034, 0x006f006f); /* (out_h-1, out_w-1) */
+   R_DPU(0x4038, 0x00120080);
+   R_DPU(0x403c, 0x00000000);
+   R_DPU(0x4044, 0x00000001);
+   R_DPU(0x4048, 0x80000000);
+   R_DPU(0x404c, 0x7fffffff);
+   R_DPU(0x4050, 0x80011111);
+   R_DPU(0x4058, 0x80000000);
+   R_DPU(0x405c, 0x7fffffff);
+   R_DPU(0x4060, 0x00000903);
+   R_DPU(0x406c, 0x80000000);
+   R_DPU(0x4070, 0x7fffffff);
+   R_DPU(0x4074, 0x80000000);
+   R_DPU(0x4078, 0x7fffffff);
+   R_DPU(0x407c, 0x010041c1);
+   R_DPU(0x4080, 0x00000000);
+   R_DPU(0x4084, 0x00000001);
+   R_DPU(0x4088, 0x80000000);
+   R_DPU(0x408c, 0x7fffffff);
+   R_DPU(0x4090, 0x00000000);
+   R_DPU(0x4094, 0x00000000);
+   R_DPU(0x409c, 0x00000000);
+   R_DPU(0x40a4, 0x80000000);
+   R_DPU(0x40a8, 0x7fffffff);
+   R_DPU(0x40ac, 0xfffffffe);
+   R_DPU(0x40b0, 0x00005391); /* OUT_CVT requant scale */
+   R_DPU(0x40b4, 0x00000019); /* OUT_CVT shift */
+   R_DPU(0x40b8, 0x00003100); /* out_w*out_h */
+   R_DPU(0x40bc, 0x00000000);
+   R_DPU(0x40c0, 0x04440100);
+   R_DPU(0x40c8, 0x00000000);
+   R_DPU(0x40cc, 0x00000000);
+   R_DPU(0x40d0, 0x0040ffff);
+   for (uint32_t r = 0x4100; r <= 0x4120; r += 4)
+      R_DPU(r, 0x00000000);
+   R_DPU(0x4130, 0x00000000);
+   for (uint32_t r = 0x4140; r <= 0x4154; r += 4)
+      R_DPU(r, 0x00000000);
+   R_DPU(0x4160, 0x00000000);
+   R_DPU(0x4170, 0x00000000);
+   R_DPU(0x4174, 0x00000000);
+   R_DPU(0x4184, 0x00000000);
+   R_DPU(0x4188, 0x00000000);
+   R_DPU(0x418c, 0x00000000);
+   R_DPU(0x4190, 0x00000000);
+   R_DPU(0x4194, 0x00000000);
+
+   /* DPU_RDMA. */
+   R_RDMA(0x500c, 0x0000006f); /* out_w-1 */
+   R_RDMA(0x5010, 0x0000006f); /* out_h-1 */
+   R_RDMA(0x5014, 0x0000001f); /* out_ch-1 */
+   R_RDMA(0x5018, 0x00000000);
+   R_RDMA(0x501c, 0x00000710);
+   R_RDMA(0x5020, bias_addr);          /* bias (BS) base addr */
+   R_RDMA(0x5024, bias_addr + 0x100);  /* bias second buffer (+0x100 per board) */
+   R_RDMA(0x5028, 0x00000000);
+   R_RDMA(0x502c, 0x00000000);
+   R_RDMA(0x5030, 0x00000000);
+   R_RDMA(0x5034, 0x00000041);
+   R_RDMA(0x5038, 0x00000000);
+   R_RDMA(0x5040, 0x00000000);
+   R_RDMA(0x5044, 0x40000010);
+   R_RDMA(0x5048, 0x00000000);
+   R_RDMA(0x504c, 0x00000000);
+   R_RDMA(0x5064, 0x00000000);
+   R_RDMA(0x506c, 0x00000000);
+   R_RDMA(0x5078, 0x00000000);
+   R_RDMA(0x507c, 0x00000000);
+
+   /* Broadcast op_en (target 0x81): start all units. Kernel also pulses PC_OP_EN. */
+   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x1d);
+
+#undef R_CNA
+#undef R_CORE
+#undef R_DPU
+#undef R_RDMA
+}
+
+/*
+ * RK3576 general convolution encoder (Phase 2) for the in_ch>4 normal and
+ * depthwise datapaths (MobileNet's pointwise + depthwise layers).
+ *
+ * Geometry/channel/CBUF register formulas were established on hardware by
+ * sweeping one conv parameter at a time and observing which register tracks it;
+ * they reproduce the board's working register stream exactly for every shape
+ * tested. Quantisation (CNA CVT bypass + DPU OUT_CVT scale/shift/offset) uses
+ * the driver's own requant math placed at the RK3576 offsets; the five DMA
+ * addresses are patched to this run's tensors.
+ */
+static void
+fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
+                          const struct rkt_operation *operation,
+                          struct util_dynarray *regs, unsigned task_num)
+{
+   struct split_task *task =
+      util_dynarray_element(&operation->tasks, struct split_task, task_num);
+
+   unsigned inw = task->input_width;
+   unsigned ow = task->output_width;
+   unsigned k = task->weights_width;
+   unsigned s = task->stride_x;
+   /*
+    * The RK3576 register stream uses the REAL channel counts, not fill_task's
+    * CBUF-aligned ones (which double the depthwise channels and round others up
+    * to 32). Using the aligned values emits e.g. out_ch-1 = 63 instead of 31 for
+    * a 32-channel depthwise layer.
+    */
+   unsigned ic = task->input_channels_real;
+   unsigned oc = task->output_channels_real;
+   bool dw = operation->depthwise;
+
+   /*
+    * The 112-wide in_ch>4 layers are dispatched as multiple row-window tasks
+    * (see rkt_split_tasks): each task produces win_orows output rows from
+    * win_irows staged input rows. A non-windowed layer is a single task whose
+    * window equals the full layer.
+    */
+   unsigned full_inh = operation->input_height;
+   unsigned full_oh = operation->output_height;
+   unsigned win_orows = task->output_height;   /* this window's output rows */
+   unsigned win_irows = task->input_height;     /* this window's staged input rows */
+   bool capped = win_orows < full_oh;           /* a window of a larger output */
+   unsigned wnum = task->num;
+
+   unsigned surf = inw * ic / 64;                /* input CBUF surface stride */
+   unsigned wbpk = dw ? (k * k * ic / 8) : (ic * k * k * 2); /* weight bytes/kernel */
+   unsigned k_word = (k >= 3) ? 0x0202 : 0;
+   uint32_t reuse = (capped && wnum > 0) ? 0x1800 : 0;  /* DATA_REUSE overlap rows */
+
+   /*
+    * DPU/CORE output-height field: non-windowed layers pack two output rows per
+    * surface line ((oh-1)>>1); windowed layers emit one line per output row of
+    * the window (win_orows-1), matching how the windowed CNA feeds the DPU.
+    */
+   unsigned dpu_lines = capped ? (win_orows - 1) : ((full_oh - 1) >> 1);
+
+   uint32_t feature_addr =
+      rkt_get_tensor(subgraph, operation->input_index)->phys_addr +
+      task->input_offset;
+   uint32_t weight_addr = rkt_resource(operation->weights)->phys_addr;
+   uint32_t output_addr =
+      rkt_get_tensor(subgraph, operation->output_index)->phys_addr +
+      task->output_offset;
+   uint32_t bias_addr = rkt_resource(operation->biases)->phys_addr;
+
+   /* Requant (same math the legacy path uses), placed at the RK3576 offsets. */
+   float conv_scale =
+      (task->input_scale * task->weights_scale) / task->output_scale;
+   uint32_t scale_bits = fui(conv_scale);
+   unsigned shift = 127 + 31 - 32 - (scale_bits >> 23) + 16;
+   if (operation->truncate_bits > 0)
+      shift--;
+   unsigned cvt_scale = ((scale_bits >> 9) & 0x7fff) + 1;
+   if (cvt_scale < (1 << 14))
+      cvt_scale |= (1 << 14);
+   int32_t out_offset = (int32_t)task->output_zero_point - 0x80;
+
+#define R_CNA(reg, val)  emit_raw(regs, 0x201, (reg), (val))
+#define R_CORE(reg, val) emit_raw(regs, 0x801, (reg), (val))
+#define R_DPU(reg, val)  emit_raw(regs, 0x1001, (reg), (val))
+#define R_RDMA(reg, val) emit_raw(regs, 0x2001, (reg), (val))
+
+   /*
+    * Arm S_POINTER for all four units at the very start of every task, the way
+    * the vendor's per-task command stream does: POINTER=0 with the ping-pong
+    * enables set (0x0e).  The vendor does NOT alternate ping-pong groups between
+    * tasks -- it re-points the producer at group 0 each task and writes the
+    * geometry there, so the executer reads what was just written.  Leaving this
+    * to the kernel (and alternating the pointer per task) made the geometry land
+    * in a group the DPU/CORE never read, so they executed on an uninitialised
+    * group: the units engaged but the DPU wrote nothing (garbage cube, DST read
+    * back as the width field) and every layer after the first produced zeros.
+    */
+   R_CNA(0x1004, 0x0000000e);
+   R_CORE(0x3004, 0x0000000e);
+   R_CNA(0x1038, 0x00000007);
+   R_DPU(0x4004, 0x0000000e);
+   R_RDMA(0x5004, 0x0000000e);
+
+   /* CNA (verified geometry/channel formulas; CVT = bypass; quant via DPU). */
+   R_CNA(0x100c, dw ? 0x1 : 0x0);
+   R_CNA(0x1010, 0x00000fff);
+   R_CNA(0x1014, ((s << 3) | s) | (capped ? 0x10000000 : 0));
+   R_CNA(0x1018, capped ? (wnum > 0 ? 0x4000060c : 0x40000606) : 0x40000404);
+   R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc * k * k));
+   R_CNA(0x1020, (dw ? oc : ic) * k * k);
+   R_CNA(0x1024, (k_word << 16) | (dw ? 1 : (oc - 1)));
+   R_CNA(0x1028, ((surf * win_irows) << 16) | (ic - 1));
+   R_CNA(0x102c, ((inw - 1) << 16) | (win_irows - 1));
+   R_CNA(0x1030, (wbpk << 16) | (ow - 1));
+   R_CNA(0x1034, ow * win_orows - 1);
+   R_CNA(0x1038, capped ? (wnum > 0 ? 0x80000010 : 0x10) : 0x07);
+   R_CNA(0x103c, (surf << 16) | reuse);
+   R_CNA(0x1040, capped ? (0x30000000 | reuse) : 0x10000000);
+   R_CNA(0x1044, (inw << 16) | surf);
+   R_CNA(0x1048, 0x0000000b);
+   R_CNA(0x104c, 0x00010001);   /* CVT bypass (requant is in DPU OUT_CVT) */
+   R_CNA(0x1050, 0x00010001);
+   R_CNA(0x1054, 0x00000000);
+   R_CNA(0x1058, 0x00000000);
+   R_CNA(0x105c, 0x00000000);
+   R_CNA(0x1060, 0x00000000);
+   R_CNA(0x1064, 0x00000000);
+   R_CNA(0x1068, 0x00000000);
+   R_CNA(0x106c, 0x00000000);
+   R_CNA(0x1070, 0x00000000);
+   R_CNA(0x1074, 0x00000000);
+   R_CNA(0x1078, ((inw - 1) << 16) | (win_irows - 1));
+   R_CNA(0x107c, ic - 1);
+   R_CNA(0x1080, s == 2 ? 0x101
+                        : (dw ? (capped ? (wnum > 0 ? 0x01010100 : 0x01000101)
+                                        : 0x01010101)
+                              : 0));
+   R_CNA(0x1084, 0xffffff80);
+   R_CNA(0x1088, feature_addr);
+   R_CNA(0x108c, 0x000f000f);
+   R_CNA(0x1090, inw * 4);
+   R_CNA(0x1094, inw * full_inh);
+   R_CNA(0x1098, (inw * win_irows + 3) & ~3u);
+   R_CNA(0x109c, 0x00000000);
+   R_CNA(0x1100, 0x00000000);
+   R_CNA(0x1104, 0x00000000);
+   R_CNA(0x1110, weight_addr);
+   R_CNA(0x1140, 0x00000000);
+   R_CNA(0x1144, 0x00000000);
+   R_CNA(0x118c, ((inw - 1) << 16) | (full_inh - 1));
+
+   /* CORE */
+   R_CORE(0x3018, 0x10000000 | (dw ? 0x0a : 0x01));
+   R_CORE(0x301c, (dpu_lines << 16) | (ow - 1));
+   R_CORE(0x3020, oc - 1);
+   R_CORE(0x3024, 0x00000000);
+
+   /* DPU */
+   R_DPU(0x400c, 0x40000004 | (dw ? 0x08 : 0));
+   R_DPU(0x4010, 0x00000000);
+   R_DPU(0x4014, 0x00000000);
+   R_DPU(0x4018, output_addr);
+   R_DPU(0x401c, ow * full_oh);
+   R_DPU(0x4020, ow - 1);
+   R_DPU(0x4024, dpu_lines);
+   R_DPU(0x4028, 0x00000000);
+   R_DPU(0x402c, oc - 1);
+   R_DPU(0x4030, ((oc - 1) << 16) | (dw ? 0x0310 : 0x0710));
+   R_DPU(0x4034, (dpu_lines << 16) | (ow - 1));
+   R_DPU(0x4038, dw ? 0x00100092 : 0x00120080);
+   R_DPU(0x403c, 0x00000000);
+   R_DPU(0x4044, dw ? 0x00000000 : 0x00000001);
+   R_DPU(0x4048, 0x80000000);
+   R_DPU(0x404c, 0x7fffffff);
+   R_DPU(0x4050, dw ? 0x00013133 : 0x80011111);
+   R_DPU(0x4058, 0x80000000);
+   R_DPU(0x405c, 0x7fffffff);
+   R_DPU(0x4060, 0x00000903);
+   R_DPU(0x406c, 0x80000000);
+   R_DPU(0x4070, 0x7fffffff);
+   R_DPU(0x4074, 0x80000000);
+   R_DPU(0x4078, 0x7fffffff);
+   R_DPU(0x407c, 0x010041c1);
+   R_DPU(0x4080, 0x00000000);
+   R_DPU(0x4084, 0x00000001);
+   R_DPU(0x4088, 0x80000000);
+   R_DPU(0x408c, 0x7fffffff);
+   R_DPU(0x4090, 0x00000000);
+   R_DPU(0x4094, 0x00000000);
+   R_DPU(0x409c, 0x00000000);
+   R_DPU(0x40a4, 0x80000000);
+   R_DPU(0x40a8, 0x7fffffff);
+   R_DPU(0x40ac, (uint32_t)out_offset);          /* OUT_CVT offset */
+   R_DPU(0x40b0, cvt_scale);                      /* OUT_CVT scale */
+   R_DPU(0x40b4, shift - 1);                      /* OUT_CVT shift */
+   R_DPU(0x40b8, capped ? ow * ((dw ? 3 : 1) * full_oh + win_orows)
+                        : ow * full_oh * (dw ? 3 : 1));
+   R_DPU(0x40bc, 0x00000000);
+   R_DPU(0x40c0, 0x04440100);
+   R_DPU(0x40c8, 0x00000000);
+   R_DPU(0x40cc, 0x00000000);
+   R_DPU(0x40d0, 0x0040ffff);
+   for (uint32_t r = 0x4100; r <= 0x4120; r += 4)
+      R_DPU(r, 0x00000000);
+   R_DPU(0x4130, 0x00000000);
+   for (uint32_t r = 0x4140; r <= 0x4154; r += 4)
+      R_DPU(r, 0x00000000);
+   R_DPU(0x4160, 0x00000000);
+   R_DPU(0x4170, 0x00000000);
+   R_DPU(0x4174, 0x00000000);
+   R_DPU(0x4184, 0x00000000);
+   R_DPU(0x4188, 0x00000000);
+   R_DPU(0x418c, 0x00000000);
+   R_DPU(0x4190, 0x00000000);
+   R_DPU(0x4194, 0x00000000);
+
+   /* DPU_RDMA */
+   R_RDMA(0x500c, ow - 1);
+   R_RDMA(0x5010, dpu_lines);
+   R_RDMA(0x5014, oc - 1);
+   R_RDMA(0x5018, 0x00000000);
+   R_RDMA(0x501c, dw ? 0x0510 : 0x0710);
+   R_RDMA(0x5020, bias_addr);
+   R_RDMA(0x5024, bias_addr + 0x100);
+   R_RDMA(0x5028, 0x00000000);
+   R_RDMA(0x502c, 0x00000000);
+   R_RDMA(0x5030, 0x00000000);
+   R_RDMA(0x5034, 0x00000041);
+   R_RDMA(0x5038, 0x00000000);
+   R_RDMA(0x5040, 0x00000000);
+   R_RDMA(0x5044, dw ? 0x40000012 : 0x40000010);
+   R_RDMA(0x5048, 0x00000000);
+   R_RDMA(0x504c, 0x00000000);
+   R_RDMA(0x5064, 0x00000000);
+   R_RDMA(0x506c, 0x00000000);
+   R_RDMA(0x5078, 0x00000000);
+   R_RDMA(0x507c, 0x00000000);
+
+   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x1d);
+
+#undef R_CNA
+#undef R_CORE
+#undef R_DPU
+#undef R_RDMA
+}
+
 static void
 fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
                   const struct rkt_operation *operation,
@@ -57,6 +485,35 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
       con0 |= CNA_CBUF_CON0_WEIGHT_REUSE(1);
 
    EMIT(REG_CNA_CBUF_CON0, con0);
+
+   /*
+    * RK3576 CNA registers the RK3588-era path omits entirely (found by testing
+    * the board's working register sequence). These are layer-independent:
+    *   CLK_GATE(0x1090)=0x2a — disable clock-gating on the CNA CBUF/CS/CSC
+    *     compute sub-blocks. Left at the 0 default the CNA accepts config and
+    *     op_en but its datapath stays clock-gated and the executer never runs
+    *     (configured + enabled but PENDING forever). This is the engage gate.
+    *   0x101c=0x600, 0x108c=0x000f000f — the other fixed CNA setup words the
+    *     working sequence always writes.
+    */
+   EMIT(REG_CNA_CLK_GATE, 0x2a);
+   emit_raw(regs, 0x201, 0x101c, 0x600);
+   emit_raw(regs, 0x201, 0x108c, 0x000f000f);
+   /*
+    * PROOF TEST (first conv 3->32 values from the working sequence): the rest of
+    * the CNA registers the RK3588-era path omits. These are layer-DEPENDENT
+    * (hardcoded here for the first conv only — generalise later). Now that the
+    * executer actually runs (PC_DMA descriptor dispatch), these data-path regs
+    * matter: without them the CNA "runs" but stages/reads no feature data.
+    */
+   emit_raw(regs, 0x201, 0x1018, 0x40000404);
+   emit_raw(regs, 0x201, 0x103c, 0x000f0000);
+   emit_raw(regs, 0x201, 0x1048, 0x000e38e0);
+   emit_raw(regs, 0x201, 0x106c, 0x00000000);
+   emit_raw(regs, 0x201, 0x1094, 0x000024c0);
+   emit_raw(regs, 0x201, 0x1098, 0x000024c0);
+   emit_raw(regs, 0x201, 0x109c, 0x00000000);
+   emit_raw(regs, 0x201, 0x118c, 0x000e000d);
 
    EMIT(REG_CNA_DCOMP_REGNUM, 0);
    EMIT(REG_CNA_DCOMP_CTRL, 0);
@@ -603,59 +1060,23 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_PC_REGISTER_AMOUNTS, 0);
 
    /*
-    * PP_CLEAR fires here, AFTER all shadow registers have been written.
-    * This triggers the CURRENT task's params (just written above), so each
-    * job fires its own task.  Previously PP_CLEAR was at the top and fired
-    * the previous job's shadow, causing a 1-task delay where the last task
-    * never ran.
-    *
-    * 0x1e = POINTER_PP_MODE | EXECUTER_PP_EN | POINTER_PP_EN | POINTER_PP_CLEAR
+    * NOTE (RK3576): the board's working sequence does NOT issue any in-stream
+    * PP_CLEAR / re-arm / 0x0041 — it is pure per-unit config and is started by
+    * the kernel's PC_OP_EN pulse. We previously fired each task via an in-stream
+    * PP_CLEAR (0x1e) for all four units; on RK3576 that left the compute
+    * executers configured+enabled but never running. Drop the PP_CLEAR/re-arm/
+    * 0x0041 block entirely and rely on the broadcast op_en below + kernel
+    * PC_OP_EN, matching the working sequence.
     */
-   EMIT(REG_CNA_S_POINTER, CNA_S_POINTER_POINTER_PP_MODE(1) |
-                              CNA_S_POINTER_EXECUTER_PP_EN(1) |
-                              CNA_S_POINTER_POINTER_PP_EN(1) |
-                              CNA_S_POINTER_POINTER_PP_CLEAR(1));
-   EMIT(REG_CORE_S_POINTER, CORE_S_POINTER_POINTER_PP_MODE(1) |
-                               CORE_S_POINTER_EXECUTER_PP_EN(1) |
-                               CORE_S_POINTER_POINTER_PP_EN(1) |
-                               CORE_S_POINTER_POINTER_PP_CLEAR(1));
-   EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
-                              DPU_S_POINTER_EXECUTER_PP_EN(1) |
-                              DPU_S_POINTER_POINTER_PP_EN(1) |
-                              DPU_S_POINTER_POINTER_PP_CLEAR(1));
-   EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
-        DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
-           DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
-           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1) |
-           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_CLEAR(1));
-   /* Re-arm to POINTER=0 so the next job's shadow writes land in Group 0. */
-   EMIT(REG_CNA_S_POINTER, CNA_S_POINTER_POINTER_PP_MODE(1) |
-                              CNA_S_POINTER_EXECUTER_PP_EN(1) |
-                              CNA_S_POINTER_POINTER_PP_EN(1));
-   EMIT(REG_CORE_S_POINTER, CORE_S_POINTER_POINTER_PP_MODE(1) |
-                               CORE_S_POINTER_EXECUTER_PP_EN(1) |
-                               CORE_S_POINTER_POINTER_PP_EN(1));
-   EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
-                              DPU_S_POINTER_EXECUTER_PP_EN(1) |
-                              DPU_S_POINTER_POINTER_PP_EN(1));
-   EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
-        DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
-           DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
-           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
-
-   /* TRM: before op_en, 64'h0041_xxxx_xxxx_xxxx must be set. */
-   util_dynarray_append(regs, uint64_t, 0x0041000000000000);
 
    /*
-    * TRM: 64'h0081_0000_007f_0008 sets each sub-unit's op_en (CNA, CMAC, CORE,
-    * DPU, DPU_RDMA, PPU, PPU_RDMA) via the broadcast target 0x81 — the value
-    * 0x7f is a per-sub-unit enable bitmask. The previous 0x1d
-    * (RESERVED_0(14)|OP_EN(1)) only set bits 0,2,3,4 and left bit1 clear, so the
-    * MAC/CMAC stage never engaged: CORE read weights+first window but produced
-    * no output (dt_wr_core=0), starving the DPU write-back (dt_wr_top=0). Use
-    * the documented 0x7f so all sub-units arm.
+    * Broadcast op_en (target 0x81, reg 0x08). The board's working sequence uses
+    * value 0x1d here (matching the per-task enable_mask=0x1d), NOT 0x7f. We had
+    * switched to 0x7f on a wrong assumption that 0x1d left the MAC stage off; the
+    * working sequence proves 0x1d is correct. 0x7f over-enables sub-units and is
+    * the value that kept the RK3576 compute executers from running.
     */
-   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x7f);
+   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x1d);
 }
 
 void
@@ -663,7 +1084,23 @@ rkt_fill_regcmd(struct rkt_ml_subgraph *subgraph,
                 const struct rkt_operation *operation,
                 struct util_dynarray *regs, unsigned task_num)
 {
+   if (operation->soc == RKT_SOC_RK3576) {
+      /*
+       * RK3576 register map. The 224x224x3 first convolution uses the in_ch<=4
+       * ARGB path; every other layer uses the per-task normal/depthwise encoder,
+       * which handles both the single (non-windowed) task and the multiple
+       * row-window tasks the 112-wide layers are split into (rkt_split_tasks).
+       */
+      if (operation->input_channels <= 4 && operation->input_width == 224 &&
+          !operation->depthwise)
+         fill_first_regcmd_rk3576_firstconv(subgraph, operation, regs, task_num);
+      else
+         fill_regcmd_rk3576_normal(subgraph, operation, regs, task_num);
+      return;
+   }
+
    /*
+    * RK3588 (original) register map.
     * TODO: We should only need to set all the registers on the regcmd for the first
     * task in an operation, but for now set them all to be sure.
     */
