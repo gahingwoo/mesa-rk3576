@@ -29,11 +29,28 @@ extern int rocket_debug;
                    ##__VA_ARGS__);                    \
    } while (0)
 
+/*
+ * The rocket driver supports two NVDLA-derived NPUs with different register
+ * maps and CBUF geometry. The SoC is detected at screen creation; all
+ * SoC-specific behaviour (register encoders, CBUF banking, the row-window split)
+ * branches on screen->soc so a single binary works on both.
+ */
+enum rkt_soc {
+   RKT_SOC_RK3588 = 0,   /* original mainline target */
+   RKT_SOC_RK3576,
+};
+
 struct rkt_screen {
    struct pipe_screen pscreen;
 
    int fd;
    struct renderonly *ro;
+
+   enum rkt_soc soc;
+   /* CBUF (convolution buffer) geometry, selected per SoC. */
+   unsigned cbuf_banks;
+   unsigned cbuf_entries_per_bank;
+   unsigned cbuf_bank_size;
 };
 
 static inline struct rkt_screen *

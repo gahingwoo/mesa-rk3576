@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <string.h>
+
 #include "util/u_inlines.h"
 
 #include "rkt_coefs.h"
@@ -183,6 +185,31 @@ calculate_bias_correction(struct rkt_ml_subgraph *subgraph,
    return correction;
 }
 
+/* Sum over the kernel of (weight - weight_zero_point), per output channel. */
+static int32_t
+calculate_weight_sum(const struct pipe_ml_operation *poperation, unsigned oc,
+                     void *map)
+{
+   unsigned input_channels = poperation->input_tensors[0]->dims[3];
+   unsigned weights_width = poperation->conv.weight_tensor->dims[1];
+   unsigned weights_height = poperation->conv.weight_tensor->dims[2];
+   unsigned weight_zero_point = poperation->conv.weight_tensor->zero_point;
+   uint8_t(*weights)[weights_width][weights_height][input_channels] = map;
+   int32_t sum = 0;
+
+   if (rkt_is_depthwise(poperation)) {
+      for (unsigned x = 0; x < weights_width; x++)
+         for (unsigned y = 0; y < weights_height; y++)
+            sum += weights[0][x][y][oc] - weight_zero_point;
+   } else {
+      for (unsigned x = 0; x < weights_width; x++)
+         for (unsigned y = 0; y < weights_height; y++)
+            for (unsigned ic = 0; ic < input_channels; ic++)
+               sum += weights[oc][x][y][ic] - weight_zero_point;
+   }
+   return sum;
+}
+
 struct pipe_resource *
 rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 const struct pipe_ml_operation *poperation,
@@ -200,6 +227,55 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                       PIPE_MAP_READ, &transfer_weights);
    struct pipe_resource *rsc;
    uint32_t *biases;
+
+   /*
+    * RK3576 SDP "bias" buffer carries the asymmetric weight-zero-point
+    * compensation, not just the bias. Layout established on hardware by
+    * capturing the vendor buffer for identifiable convs (symmetric/asymmetric,
+    * zero/non-zero bias): per group of 8 output channels, 64 bytes =
+    *   [ 8x int32 A | 8x int16 B | 8x int16 C ]
+    *   A[oc] = 0x80 * ( sum_kernel(wt_q - wt_zp) + bias_q[oc] )
+    *   B     = 0x80 - wt_zp                       (per layer)
+    *   C[oc] = 0x4000 - (in_zp - 0x80) * sum_kernel(wt_q - wt_zp)
+    * The CMAC accumulates with the (wt_q - 0x80) stored weights and the HW adds
+    * B * per-output-input-sum + bias, which corrects for wt_zp != 0x80. mesa's
+    * old single-uint32-per-channel bias left this uncompensated, so every layer
+    * with an asymmetric weight zero point drifted/saturated.
+    */
+   if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576) {
+      unsigned wt_zp = poperation->conv.weight_tensor->zero_point;
+      int32_t in_zp = poperation->input_tensors[0]->zero_point;
+      unsigned groups = DIV_ROUND_UP(output_channels, 8);
+      unsigned bufsize = groups * 64 + 0x100;   /* structure + zeroed X2 pad */
+      uint8_t *b8;
+
+      *truncate_bits = 0;
+      rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT, bufsize);
+      b8 = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
+      memset(b8, 0, bufsize);
+
+      for (unsigned oc = 0; oc < output_channels; oc++) {
+         int32_t sw = calculate_weight_sum(poperation, oc, weights);
+         int32_t A = 0x80 * (sw + biases_in[oc]);
+         int16_t B = (int16_t)(0x80 - (int32_t)wt_zp);
+         int16_t C = (int16_t)(0x4000 - (in_zp - 0x80) * sw);
+         uint8_t *gb = b8 + (oc / 8) * 64;
+         unsigned i = oc % 8;
+
+         *(int32_t *)(gb + 0 + i * 4) = A;
+         *(int16_t *)(gb + 32 + i * 2) = B;
+         *(int16_t *)(gb + 48 + i * 2) = C;
+      }
+
+      if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
+         static int task = 0;
+         rkt_dump_buffer(b8, "biases", 0, task++, 0, bufsize);
+      }
+      pipe_buffer_unmap(pcontext, transfer_out);
+      pipe_buffer_unmap(pcontext, transfer_weights);
+      pipe_buffer_unmap(pcontext, transfer_in);
+      return rsc;
+   }
 
    rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT,
                             output_channels * sizeof(uint32_t));

@@ -453,7 +453,9 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x5018, 0x00000000);
    R_RDMA(0x501c, dw ? 0x0510 : 0x0710);
    R_RDMA(0x5020, bias_addr);
-   R_RDMA(0x5024, bias_addr + 0x100);
+   /* Second SDP operand points just past the [A|B|C] bias structure
+    * (DIV_ROUND_UP(oc,8)*64 bytes); it lands in the zeroed pad of the bias bo. */
+   R_RDMA(0x5024, bias_addr + DIV_ROUND_UP(oc, 8) * 64);
    R_RDMA(0x5028, 0x00000000);
    R_RDMA(0x502c, 0x00000000);
    R_RDMA(0x5030, 0x00000000);

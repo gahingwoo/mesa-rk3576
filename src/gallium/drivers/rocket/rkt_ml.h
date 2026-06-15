@@ -11,10 +11,11 @@
 #include "rkt_device.h"
 
 // http://nvdla.org/hw/v1/ias/unit_description.html#convolution-buffer
-#define CBUF_BANK_SIZE        32768
-#define CBUF_BANKS            12
-#define CBUF_ENTRIES_PER_BANK 256
-#define CBUF_ENTRY_SIZE       (CBUF_BANK_SIZE / CBUF_ENTRIES_PER_BANK)
+// CBUF (convolution buffer) bank count and entries-per-bank differ by SoC and
+// are selected at runtime (screen->cbuf_*, copied onto each rkt_operation):
+//   RK3588: 12 banks x 256 entries (384 KiB);  RK3576: 16 banks x 512 (1 MiB).
+// The entry width is the 128-byte HW atomic on both, so it stays a constant.
+#define CBUF_ENTRY_SIZE       128
 #define FEATURE_ATOMIC_SIZE   16
 #define WEIGHT_ATOMIC_SIZE    32
 #define ATOMIC_K_SIZE         16
@@ -107,6 +108,13 @@ struct rkt_operation {
    float weights_scale;
 
    int add_tensor;
+
+   /* SoC + CBUF geometry, copied from the screen so the per-operation task
+    * splitter and register encoders can branch without a screen handle. */
+   enum rkt_soc soc;
+   unsigned cbuf_banks;
+   unsigned cbuf_entries_per_bank;
+   unsigned cbuf_bank_size;
 
    struct util_dynarray tasks; /* struct split_task */
 };

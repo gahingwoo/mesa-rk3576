@@ -9,11 +9,55 @@
 #include "drm-uapi/rocket_accel.h"
 
 #include <xf86drm.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include "util/os_mman.h"
 #include "util/ralloc.h"
 #include "util/u_inlines.h"
 #include "util/u_surface.h"
 #include "util/u_transfer.h"
+
+/*
+ * Detect the SoC behind the rocket DRM device. The rocket uAPI has no version/
+ * param query, so read the platform device's OF "compatible" via sysfs (the
+ * NVDLA-derived NPUs differ by register map + CBUF geometry). ROCKET_SOC=rk3576|
+ * rk3588 overrides. Defaults to RK3576 (this tree's primary target) when the
+ * compatible can't be read.
+ */
+static enum rkt_soc
+rkt_detect_soc(int fd)
+{
+   const char *override = getenv("ROCKET_SOC");
+   if (override) {
+      if (strstr(override, "3588"))
+         return RKT_SOC_RK3588;
+      if (strstr(override, "3576"))
+         return RKT_SOC_RK3576;
+   }
+
+   struct stat st;
+   if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+      char path[128], buf[512];
+      snprintf(path, sizeof(path),
+               "/sys/dev/char/%u:%u/device/of_node/compatible",
+               major(st.st_rdev), minor(st.st_rdev));
+      FILE *f = fopen(path, "r");
+      if (f) {
+         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+         fclose(f);
+         buf[n] = '\0';
+         /* compatible is a NUL-separated list; scan the whole blob. */
+         for (size_t i = 0; i < n; i++) {
+            if (!strncmp(buf + i, "rk3588", 6) || !strncmp(buf + i, "rk3568", 6))
+               return RKT_SOC_RK3588;
+            if (!strncmp(buf + i, "rk3576", 6))
+               return RKT_SOC_RK3576;
+         }
+      }
+   }
+
+   return RKT_SOC_RK3576;
+}
 
 static const struct debug_named_value rocket_debug_options[] = {
    {"dbg_msgs", ROCKET_DBG_MSGS, "Print debug messages"},
@@ -221,6 +265,19 @@ rkt_screen_create(int fd,
    rocket_debug = debug_get_option_rocket_debug();
 
    rkt_screen->fd = fd;
+
+   rkt_screen->soc = rkt_detect_soc(fd);
+   if (rkt_screen->soc == RKT_SOC_RK3576) {
+      /* RK3576: 16 banks x 64 KiB (1 MiB), 512 x 128-byte entries per bank. */
+      rkt_screen->cbuf_banks = 16;
+      rkt_screen->cbuf_entries_per_bank = 512;
+      rkt_screen->cbuf_bank_size = 65536;
+   } else {
+      /* RK3588 (NVDLA): 12 banks x 32 KiB (384 KiB), 256 x 128-byte entries. */
+      rkt_screen->cbuf_banks = 12;
+      rkt_screen->cbuf_entries_per_bank = 256;
+      rkt_screen->cbuf_bank_size = 32768;
+   }
 
    screen->get_screen_fd = rkt_screen_get_fd;
    screen->destroy = rkt_destroy_screen;
