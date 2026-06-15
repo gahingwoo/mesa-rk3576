@@ -42,6 +42,60 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
       pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT, weights_size);
    weights_out = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
 
+   enum rkt_soc soc = rkt_screen(subgraph->base.context->screen)->soc;
+
+   /*
+    * RK3576 depthwise weight layout.
+    *
+    * Established on hardware by capturing the vendor runtime weight buffer for
+    * a depthwise layer whose kernel encodes its own (channel, ky, kx) position,
+    * then reading back which byte tracks which weight.  The CMAC consumes the
+    * depthwise weights in a different format than the RK3588 contiguous packing
+    * below; feeding it the RK3588 layout leaves the depthwise CORE unit unable
+    * to start (it never opens, the job hangs).
+    *
+    * The buffer is KH*KW spatial blocks in row-major (ky outer, kx inner)
+    * order.  Each block packs the channels two at a time, every channel pair
+    * followed by two weight-zero-point pad bytes, i.e. two bytes per channel:
+    *
+    *   buf[p*block + g*4 + 0] = w[2g  ][ky][kx]   (p = ky*KW + kx)
+    *   buf[p*block + g*4 + 1] = w[2g+1][ky][kx]
+    *   buf[p*block + g*4 + 2] = zp
+    *   buf[p*block + g*4 + 3] = zp
+    *
+    * block = DIV_ROUND_UP(channels, 2) * 4, so for the 32-channel layers the
+    * block is 64 bytes and the whole buffer is 9*64 = 576 bytes, matching the
+    * size the CNA weight DMA is programmed with (0x101c).
+    */
+   if (soc == RKT_SOC_RK3576 && rkt_is_depthwise(poperation)) {
+      unsigned channels = input_channels_real;
+      uint8_t pad = zero_point - 0x80;
+      unsigned n = 0;
+
+      for (int y = 0; y < weights_width; y++) {        /* ky (dims[1]) */
+         for (int x = 0; x < weights_height; x++) {     /* kx (dims[2]) */
+            for (unsigned g = 0; g < DIV_ROUND_UP(channels, 2); g++) {
+               for (unsigned s = 0; s < 2; s++) {
+                  unsigned c = g * 2 + s;
+                  weights_out[n++] =
+                     c < channels ? weights_in[0][y][x][c] - 0x80 : pad;
+               }
+               weights_out[n++] = pad;
+               weights_out[n++] = pad;
+            }
+         }
+      }
+
+      if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
+         static int task = 0;
+         rkt_dump_buffer(weights_out, "weights", 0, task++, 0, weights_size);
+      }
+
+      pipe_buffer_unmap(pcontext, transfer_out);
+      pipe_buffer_unmap(pcontext, transfer_in);
+      return rsc;
+   }
+
    unsigned input_channel_groups = WEIGHT_ATOMIC_SIZE;
    if (rkt_is_depthwise(poperation))
       input_channel_groups *= 2;

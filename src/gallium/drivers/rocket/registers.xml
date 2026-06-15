@@ -479,9 +479,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
       <bitfield name="RGP_TYPE" low="26" high="29" type="uint"/>
       <bitfield name="NONALIGN" pos="25" type="uint"/>
       <bitfield name="SURF_LEN" low="9" high="24" type="uint"/>
-      <bitfield name="BURST_LEN" low="7" high="8" type="uint"/>
-      <bitfield name="CONV_MODE" low="4" high="5" type="uint"/>
-      <bitfield name="OUTPUT_MODE" low="1" high="3" type="uint"/>
+      <bitfield name="BURST_LEN" low="5" high="8" type="uint"/>
+      <bitfield name="CONV_MODE" low="3" high="4" type="uint"/>
+      <bitfield name="OUTPUT_MODE" low="1" high="2" type="uint"/>
       <bitfield name="FLYING_MODE" pos="0" type="uint"/>
    </reg32>
    <reg32 offset="0x4010" name="DATA_FORMAT">
