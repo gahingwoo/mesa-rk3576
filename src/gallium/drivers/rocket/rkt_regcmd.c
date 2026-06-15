@@ -158,9 +158,29 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x409c, 0x00000000);
    R_DPU(0x40a4, 0x80000000);
    R_DPU(0x40a8, 0x7fffffff);
-   R_DPU(0x40ac, 0xfffffffe);
-   R_DPU(0x40b0, 0x00005391); /* OUT_CVT requant scale */
-   R_DPU(0x40b4, 0x00000019); /* OUT_CVT shift */
+   /*
+    * OUT_CVT requant from THIS conv's real scales. The previously hardcoded
+    * 0xfffffffe/0x5391/0x19 were captured from a different (random-weight)
+    * first conv, so they saturated MobileNet's conv0 output to the ReLU6
+    * extremes and every downstream layer then clamped. Compute it the same way
+    * the normal encoder does.
+    */
+   {
+      float fc_conv_scale =
+         (task->input_scale * task->weights_scale) / task->output_scale;
+      uint32_t fc_scale_bits = fui(fc_conv_scale);
+      unsigned fc_shift = 127 + 31 - 32 - (fc_scale_bits >> 23) + 16;
+      unsigned fc_cvt_scale = ((fc_scale_bits >> 9) & 0x7fff) + 1;
+
+      if (operation->truncate_bits > 0)
+         fc_shift--;
+      if (fc_cvt_scale < (1 << 14))
+         fc_cvt_scale |= (1 << 14);
+
+      R_DPU(0x40ac, (uint32_t)((int32_t)task->output_zero_point - 0x80));
+      R_DPU(0x40b0, fc_cvt_scale);   /* OUT_CVT requant scale */
+      R_DPU(0x40b4, fc_shift - 1);   /* OUT_CVT shift */
+   }
    R_DPU(0x40b8, 0x00003100); /* out_w*out_h */
    R_DPU(0x40bc, 0x00000000);
    R_DPU(0x40c0, 0x04440100);
@@ -317,7 +337,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x100c, dw ? 0x1 : 0x0);
    R_CNA(0x1010, 0x00000fff);
    R_CNA(0x1014, ((s << 3) | s) | (capped ? 0x10000000 : 0));
-   R_CNA(0x1018, capped ? (wnum > 0 ? 0x4000060c : 0x40000606) : 0x40000404);
+   R_CNA(0x1018, capped ? (wnum > 0 ? 0x4000060c : 0x40000606) : 0x40000505);
    R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc * k * k));
    R_CNA(0x1020, (dw ? oc : ic) * k * k);
    R_CNA(0x1024, (k_word << 16) | (dw ? 1 : (oc - 1)));
@@ -327,7 +347,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x1034, ow * win_orows - 1);
    R_CNA(0x1038, capped ? (wnum > 0 ? 0x80000010 : 0x10) : 0x07);
    R_CNA(0x103c, (surf << 16) | reuse);
-   R_CNA(0x1040, capped ? (0x30000000 | reuse) : 0x10000000);
+   R_CNA(0x1040, capped ? (0x30000000 | reuse) : 0x14000000);
    R_CNA(0x1044, (inw << 16) | surf);
    R_CNA(0x1048, 0x0000000b);
    R_CNA(0x104c, 0x00010001);   /* CVT bypass (requant is in DPU OUT_CVT) */
