@@ -119,8 +119,15 @@ compile_operation(struct rkt_ml_subgraph *subgraph,
       struct split_task *task =
          util_dynarray_element(&operation->tasks, struct split_task, i);
 
-      if (i < num_tasks - 1) {
-         /* Patch next address and amount of regs to fetch, positions are relative
+      if (i < num_tasks - 1 && operation->soc != RKT_SOC_RK3576) {
+         /*
+          * RK3588 chains tasks inside one PC run by patching the next task's
+          * regcmd address into the trailing PC_BASE_ADDRESS/PC_REGISTER_AMOUNTS
+          * slots. RK3576 instead dispatches each task as its own PC submit (the
+          * kernel iterates the drm_rocket_task array), and the per-window regcmd
+          * ends in real unit registers — so this patch would corrupt them.
+          *
+          * Patch next address and amount of regs to fetch, positions are relative
           * to end */
          unsigned reg_count = util_dynarray_num_elements(&regcfgs[i], uint64_t);
          uint64_t *next_address_reg =
@@ -170,6 +177,12 @@ lower_convolution(struct rkt_ml_subgraph *subgraph,
 {
    util_dynarray_init(&operation->tasks, NULL);
 
+   struct rkt_screen *screen = rkt_screen(subgraph->base.context->screen);
+   operation->soc = screen->soc;
+   operation->cbuf_banks = screen->cbuf_banks;
+   operation->cbuf_entries_per_bank = screen->cbuf_entries_per_bank;
+   operation->cbuf_bank_size = screen->cbuf_bank_size;
+
    operation->depthwise = rkt_is_depthwise(poperation);
    operation->padding_same = poperation->conv.padding_same;
    operation->stride = poperation->conv.stride_x;
@@ -191,7 +204,26 @@ lower_convolution(struct rkt_ml_subgraph *subgraph,
    operation->weights_width = poperation->conv.weight_tensor->dims[1];
    operation->weights_height = poperation->conv.weight_tensor->dims[2];
    operation->weights_zero_point = poperation->conv.weight_tensor->zero_point;
-   operation->weights_scale = poperation->conv.weight_tensor->scale;
+   /*
+    * MobileNet conv/depthwise weights are PER-AXIS quantized: the real scales
+    * live in weight_tensor->scales[output_channel], while the singular
+    * ->scale field is left ~1.0. Using the singular scale made the OUT_CVT
+    * requant multiplier ~320x too large, so every normal-path layer saturated
+    * to the output offset (depthwise -> 0x80, pointwise -> 0x00) and the whole
+    * graph after the first conv came out constant/zero. The DPU OUT_CVT is a
+    * single global scale, so collapse the per-channel scales to their mean as
+    * a first-order requant (per-channel correction belongs in the weight-buffer
+    * tail, like the vendor, and is a TODO).
+    */
+   if (poperation->conv.weight_tensor->scales) {
+      unsigned n = poperation->output_tensors[0]->dims[3];
+      float sum = 0.0f;
+      for (unsigned c = 0; c < n; c++)
+         sum += poperation->conv.weight_tensor->scales[c];
+      operation->weights_scale = n ? sum / n : poperation->conv.weight_tensor->scale;
+   } else {
+      operation->weights_scale = poperation->conv.weight_tensor->scale;
+   }
 
    operation->weights = rkt_fill_weights(subgraph, poperation);
    operation->biases =

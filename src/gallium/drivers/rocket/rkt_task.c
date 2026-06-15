@@ -30,7 +30,7 @@ calc_input_banks(struct rkt_operation *operation)
 {
    unsigned entries_per_slice = calc_entries_per_slice(operation);
    return DIV_ROUND_UP(entries_per_slice * operation->input_height,
-                       CBUF_ENTRIES_PER_BANK);
+                       operation->cbuf_entries_per_bank);
 }
 
 static unsigned
@@ -45,7 +45,7 @@ calc_weights_banks(struct rkt_operation *operation)
    if (!operation->depthwise)
       bytes *= operation->output_channels;
    entries = DIV_ROUND_UP(bytes, CBUF_ENTRY_SIZE);
-   banks = DIV_ROUND_UP(entries, CBUF_ENTRIES_PER_BANK);
+   banks = DIV_ROUND_UP(entries, operation->cbuf_entries_per_bank);
 
    /* Why do we need an extra bank? The calc above might be wrong on this HW */
    banks++;
@@ -194,7 +194,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
    unsigned input_banks_required = calc_input_banks(operation);
    unsigned weights_banks_required = calc_weights_banks(operation);
    unsigned available_weights_banks = weights_banks_required;
-   unsigned available_input_banks = CBUF_BANKS - weights_banks_required;
+   unsigned available_input_banks = operation->cbuf_banks - weights_banks_required;
    unsigned pad_top;
    unsigned pad_bottom;
    unsigned pad_left;
@@ -203,14 +203,70 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
    calc_explicit_padding(operation, &pad_top, &pad_bottom, &pad_left,
                          &pad_right);
 
-   if (weights_banks_required + 1 < CBUF_BANKS) {
+   if (weights_banks_required + 1 < operation->cbuf_banks) {
       /* Full weights, partial input */
       operation->reuse_weights_cbuf = true;
    } else {
       /* Partial weights, partial input */
       operation->reuse_weights_cbuf = false;
       available_input_banks = 7;
-      available_weights_banks = CBUF_BANKS - available_input_banks;
+      available_weights_banks = operation->cbuf_banks - available_input_banks;
+   }
+
+   /*
+    * RK3576 in_ch>4 row-window split: the 112-wide layers stage only a window
+    * of input rows in the CBUF, so the convolution is dispatched as balanced
+    * row-window tasks (window output rows measured on the board). Stride-1
+    * (depthwise 3x3 / pointwise) is handled here; other shapes use the generic
+    * path below.
+    */
+   if (operation->soc == RKT_SOC_RK3576 && operation->input_channels > 4 &&
+       operation->input_width >= 112 && operation->stride == 1) {
+      unsigned full_oh = operation->output_height;
+      /*
+       * Use a single full-height window for the 112-wide layers. The earlier
+       * multi-window "capped" path (0x1014 bit28, 0x1018=...0606,
+       * 0x1040=0x30000000) does not match the vendor, which windows WITHOUT the
+       * capped flags (0x1014=0x09, 0x1018=...0505, 0x1040=0x14000000); fed the
+       * capped flags the DPU engaged but wrote nothing. A single window
+       * (capped=false, vendor-style flags) makes the normal/depthwise path
+       * write its output, and the 112-row input window fits the RK3576 CBUF, so
+       * no row-window split is needed for MobileNet. Matching the vendor's
+       * non-capped multi-window split (for models that overflow the CBUF) is a
+       * TODO.
+       */
+      unsigned max_owin = full_oh;
+      unsigned num_win = DIV_ROUND_UP(full_oh, max_owin);
+      unsigned base = DIV_ROUND_UP(full_oh, num_win);
+      unsigned overlap = (operation->weights_height - 1) / 2;
+      unsigned line_in = calc_line_stride(operation->input_width);
+      unsigned line_out = calc_line_stride(operation->output_width);
+      unsigned out_start = 0;
+
+      for (unsigned i = 0; i < num_win; i++) {
+         struct split_task task = {0};
+         unsigned out_rows = MIN2(base, full_oh - out_start);
+
+         task.num = i;
+         fill_task(subgraph, operation, &task);
+         task.input_banks = available_input_banks;
+         task.weights_banks = available_weights_banks;
+         task.input_data_entries = task.input_banks * operation->cbuf_entries_per_bank;
+         task.output_height = out_rows;
+         task.input_height = out_rows + overlap;
+         task.input_offset =
+            (out_start >= overlap ? out_start - overlap : 0) * line_in;
+         task.output_offset = out_start * line_out;
+         task.pad_top = (i == 0) ? pad_top : 0;
+         task.pad_bottom = (i == num_win - 1) ? pad_bottom : 0;
+         task.pad_left = pad_left;
+         task.pad_right = pad_right;
+         task.atomic_count = task.output_width * out_rows;
+
+         util_dynarray_append(&operation->tasks, struct split_task, task);
+         out_start += out_rows;
+      }
+      return;
    }
 
    if (input_banks_required <= available_input_banks) {
@@ -221,8 +277,8 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
       task.num = 0;
       fill_task(subgraph, operation, &task);
       task.input_banks = input_banks_required;
-      task.weights_banks = CBUF_BANKS - task.input_banks;
-      task.input_data_entries = task.input_banks * CBUF_ENTRIES_PER_BANK;
+      task.weights_banks = operation->cbuf_banks - task.input_banks;
+      task.input_data_entries = task.input_banks * operation->cbuf_entries_per_bank;
       task.input_height = operation->input_height;
 
       task.pad_top = pad_top;
@@ -239,7 +295,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
 
    struct split_task task = {0};
    unsigned available_slices =
-      (CBUF_ENTRIES_PER_BANK * available_input_banks) / entries_per_slice;
+      (operation->cbuf_entries_per_bank * available_input_banks) / entries_per_slice;
 
    task.num = 0;
    fill_task(subgraph, operation, &task);
@@ -355,7 +411,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
 
       cur_task->input_banks = available_input_banks;
       cur_task->weights_banks = available_weights_banks;
-      cur_task->input_data_entries = cur_task->input_banks * CBUF_ENTRIES_PER_BANK;
+      cur_task->input_data_entries = cur_task->input_banks * operation->cbuf_entries_per_bank;
 
       output_height_processed += cur_task->output_height;
    }
