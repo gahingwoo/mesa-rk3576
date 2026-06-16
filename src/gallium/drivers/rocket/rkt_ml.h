@@ -47,6 +47,11 @@ struct split_task {
    int input_line_stride;
    int input_surface_stride;
    unsigned input_offset;
+   /* RK3576 row-window: cumulative staged input rows of the windows before this
+    * one (-> CNA CBUF input offset, 0x1040 low) and this window's first real
+    * input row (-> CNA DATA_REUSE base, 0x103c low). */
+   unsigned cbuf_input_row_start;
+   unsigned cbuf_reuse_row;
 
    unsigned output_width;
    unsigned output_height;

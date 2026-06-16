@@ -290,14 +290,14 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    unsigned surf = inw * ic / 64;                /* input CBUF surface stride */
    unsigned wbpk = dw ? (k * k * ic / 8) : (ic * k * k * 2); /* weight bytes/kernel */
    unsigned k_word = (k >= 3) ? 0x0202 : 0;
-   uint32_t reuse = (capped && wnum > 0) ? 0x1800 : 0;  /* DATA_REUSE overlap rows */
+   uint32_t reuse = (wnum > 0) ? task->cbuf_reuse_row * surf : 0;  /* DATA_REUSE base */
 
    /*
     * DPU/CORE output-height field: non-windowed layers pack two output rows per
     * surface line ((oh-1)>>1); windowed layers emit one line per output row of
     * the window (win_orows-1), matching how the windowed CNA feeds the DPU.
     */
-   unsigned dpu_lines = capped ? (win_orows - 1) : ((full_oh - 1) >> 1);
+   unsigned dpu_lines = win_orows - 1;
 
    uint32_t feature_addr =
       rkt_get_tensor(subgraph, operation->input_index)->phys_addr +
@@ -345,8 +345,8 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    /* CNA (verified geometry/channel formulas; CVT = bypass; quant via DPU). */
    R_CNA(0x100c, dw ? 0x1 : 0x0);
    R_CNA(0x1010, 0x00000fff);
-   R_CNA(0x1014, ((s << 3) | s) | (capped ? 0x10000000 : 0));
-   R_CNA(0x1018, capped ? (wnum > 0 ? 0x4000060c : 0x40000606) : 0x40000505);
+   R_CNA(0x1014, (s << 3) | s);
+   R_CNA(0x1018, 0x40000505 | (wnum > 0 ? 0x80000000 : 0));
    R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc * k * k));
    R_CNA(0x1020, (dw ? oc : ic) * k * k);
    R_CNA(0x1024, (k_word << 16) | (dw ? 1 : (oc - 1)));
@@ -354,9 +354,9 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x102c, ((inw - 1) << 16) | (win_irows - 1));
    R_CNA(0x1030, (wbpk << 16) | (ow - 1));
    R_CNA(0x1034, ow * win_orows - 1);
-   R_CNA(0x1038, capped ? (wnum > 0 ? 0x80000010 : 0x10) : 0x07);
+   R_CNA(0x1038, 0x07 | (wnum > 0 ? 0x80000000 : 0));
    R_CNA(0x103c, (surf << 16) | reuse);
-   R_CNA(0x1040, capped ? (0x30000000 | reuse) : 0x14000000);
+   R_CNA(0x1040, 0x14000000 | (wnum > 0 ? task->cbuf_input_row_start * surf : 0));
    R_CNA(0x1044, (inw << 16) | surf);
    R_CNA(0x1048, 0x0000000b);
    R_CNA(0x104c, 0x00010001);   /* CVT bypass (requant is in DPU OUT_CVT) */
@@ -434,8 +434,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x40ac, (uint32_t)out_offset);          /* OUT_CVT offset */
    R_DPU(0x40b0, cvt_scale);                      /* OUT_CVT scale */
    R_DPU(0x40b4, shift - 1 + rkt_out_shift_add()); /* OUT_CVT shift (+0x80 de-scale) */
-   R_DPU(0x40b8, capped ? ow * ((dw ? 3 : 1) * full_oh + win_orows)
-                        : ow * full_oh * (dw ? 3 : 1));
+   R_DPU(0x40b8, ow * ((dw ? 4 : 2) * full_oh - win_orows));
    R_DPU(0x40bc, 0x00000000);
    R_DPU(0x40c0, 0x04440100);
    R_DPU(0x40c8, 0x00000000);

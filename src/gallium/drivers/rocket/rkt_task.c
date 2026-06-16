@@ -223,48 +223,56 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
    if (operation->soc == RKT_SOC_RK3576 && operation->input_channels > 4 &&
        operation->input_width >= 112 && operation->stride == 1) {
       unsigned full_oh = operation->output_height;
+      unsigned in_h = operation->input_height;
       /*
-       * Use a single full-height window for the 112-wide layers. The earlier
-       * multi-window "capped" path (0x1014 bit28, 0x1018=...0606,
-       * 0x1040=0x30000000) does not match the vendor, which windows WITHOUT the
-       * capped flags (0x1014=0x09, 0x1018=...0505, 0x1040=0x14000000); fed the
-       * capped flags the DPU engaged but wrote nothing. A single window
-       * (capped=false, vendor-style flags) makes the normal/depthwise path
-       * write its output, and the 112-row input window fits the RK3576 CBUF, so
-       * no row-window split is needed for MobileNet. Matching the vendor's
-       * non-capped multi-window split (for models that overflow the CBUF) is a
-       * TODO.
+       * Vendor row-window tiling for the 112-wide stride-1 layers. The CNA stages
+       * at most ~91 input rows per task -- smaller than the bank math above would
+       * allow (the CBUF is split for ping-pong double buffering) -- so each layer
+       * is dispatched as input-row windows. The window is sized on INPUT rows; the
+       * output rows follow from the kernel: dw1 (3x3) -> 90 + 22 output (91 + 23
+       * input), pw1 (1x1) -> 91 + 21 (91 + 21). Each window is "capped"
+       * (win_orows < full_oh), so the encoder emits one surface line per output row
+       * with the vendor's non-"capped"-flag form (it never uses the bit28 /
+       * 0x30000000 flags). Window N's CNA CBUF input offset (0x1040 low) is the
+       * cumulative staged input rows of the earlier windows, carried in the task.
        */
-      unsigned max_owin = full_oh;
-      unsigned num_win = DIV_ROUND_UP(full_oh, max_owin);
-      unsigned base = DIV_ROUND_UP(full_oh, num_win);
+      unsigned max_iwin = 91;
       unsigned overlap = (operation->weights_height - 1) / 2;
       unsigned line_in = calc_line_stride(operation->input_width);
       unsigned line_out = calc_line_stride(operation->output_width);
       unsigned out_start = 0;
+      unsigned cbuf_rows = 0;
 
-      for (unsigned i = 0; i < num_win; i++) {
+      while (out_start < full_oh) {
          struct split_task task = {0};
-         unsigned out_rows = MIN2(base, full_oh - out_start);
+         unsigned in_lo = (out_start >= overlap) ? out_start - overlap : 0;
+         unsigned out_end = MIN2(full_oh, in_lo + max_iwin - overlap);
+         unsigned win_orows = out_end - out_start;
+         unsigned in_hi = MIN2(in_h - 1, (out_end - 1) + overlap);
+         unsigned win_irows = in_hi - in_lo + 1;
+         bool last = out_end >= full_oh;
 
-         task.num = i;
+         task.num =
+            util_dynarray_num_elements(&operation->tasks, struct split_task);
          fill_task(subgraph, operation, &task);
          task.input_banks = available_input_banks;
          task.weights_banks = available_weights_banks;
          task.input_data_entries = task.input_banks * operation->cbuf_entries_per_bank;
-         task.output_height = out_rows;
-         task.input_height = out_rows + overlap;
-         task.input_offset =
-            (out_start >= overlap ? out_start - overlap : 0) * line_in;
+         task.output_height = win_orows;
+         task.input_height = win_irows;
+         task.input_offset = in_lo * line_in;
          task.output_offset = out_start * line_out;
-         task.pad_top = (i == 0) ? pad_top : 0;
-         task.pad_bottom = (i == num_win - 1) ? pad_bottom : 0;
+         task.cbuf_input_row_start = cbuf_rows;
+         task.cbuf_reuse_row = in_lo;
+         task.pad_top = (out_start == 0) ? pad_top : 0;
+         task.pad_bottom = last ? pad_bottom : 0;
          task.pad_left = pad_left;
          task.pad_right = pad_right;
-         task.atomic_count = task.output_width * out_rows;
+         task.atomic_count = task.output_width * win_orows;
 
          util_dynarray_append(&operation->tasks, struct split_task, task);
-         out_start += out_rows;
+         cbuf_rows += win_irows;
+         out_start = out_end;
       }
       return;
    }
