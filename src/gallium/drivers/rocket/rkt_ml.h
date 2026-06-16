@@ -129,6 +129,17 @@ struct rkt_ml_subgraph {
 
    struct util_dynarray operations; /* rkt_operation */
    struct util_dynarray tensors;    /* pipe_resource* */
+
+   /*
+    * RK3576 whole-graph dispatch: the vendor submits every task of every layer
+    * as ONE PC job (task_number = total tasks, uniform per-task regcmd stride,
+    * a single OP_EN). All operations' per-task regcmds are repacked contiguously
+    * at that uniform stride into this one buffer; each split_task.regcfg_addr is
+    * rewritten to point into it. NULL on RK3588 (per-operation dispatch).
+    */
+   struct pipe_resource *graph_regcmd;
+   unsigned graph_task_count;
+   unsigned graph_stride_amount; /* uniform per-task regcmd u64 count (== stride) */
 };
 
 bool
