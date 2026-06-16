@@ -3,9 +3,25 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
+
 #include "rkt_regcmd.h"
 #include "rkt_ml.h"
 #include "rkt_registers.h"
+
+/*
+ * RK3576 OUT_CVT extra right-shift, a board-debug knob for the normal encoder.
+ * Default 0 (no change to the computed shift). ROCKET_OUT_SHIFT_ADD=N adds N to
+ * the computed OUT_CVT shift so the per-layer requant magnitude can be swept on
+ * the board without a rebuild while the remaining layers' requant is closed out
+ * against the vendor capture.
+ */
+static unsigned
+rkt_out_shift_add(void)
+{
+   const char *s = getenv("ROCKET_OUT_SHIFT_ADD");
+   return s ? (unsigned)atoi(s) : 0;
+}
 
 static void
 emit_raw(struct util_dynarray *regs, uint32_t target, uint32_t reg,
@@ -95,7 +111,10 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x1058, 0xffffff80);
    R_CNA(0x105c, 0xffffff80);
    R_CNA(0x1060, 0x00000000);
-   R_CNA(0x1064, 0x00000777);
+   R_CNA(0x1064, 0x00000000);   /* FC_CON1 DATA_OFFSET=0 (vendor); 0x777 made the
+                                 * CNA fetch the feature from a 1911-off position,
+                                 * so the CMAC convolved garbage -> conv0 output
+                                 * collapsed to +-(one constant) across the map. */
    R_CNA(0x1068, 0x00000000);
    R_CNA(0x106c, 0x00000000);
    R_CNA(0x1070, 0x00000000);
@@ -159,28 +178,18 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x40a4, 0x80000000);
    R_DPU(0x40a8, 0x7fffffff);
    /*
-    * OUT_CVT requant from THIS conv's real scales. The previously hardcoded
-    * 0xfffffffe/0x5391/0x19 were captured from a different (random-weight)
-    * first conv, so they saturated MobileNet's conv0 output to the ReLU6
-    * extremes and every downstream layer then clamped. Compute it the same way
-    * the normal encoder does.
+    * OUT_CVT requant for conv0, vendor-exact. A register-by-register diff of
+    * the live vendor RK3576 conv0 regcmd against this encoder showed these three
+    * are this conv0's real captured values (offset -2, scale 0x5391, shift 25) --
+    * NOT, as a previous comment guessed, leftovers from a random-weight conv.
+    * Computing them instead (the block that used to live here) put offset -128 /
+    * scale 0x76be / shift 22, which is wrong for conv0. The output saturation we
+    * chased to here was actually the CNA FC_CON1=0x777 feature-offset bug below;
+    * with that fixed these vendor values are the correct requant.
     */
-   {
-      float fc_conv_scale =
-         (task->input_scale * task->weights_scale) / task->output_scale;
-      uint32_t fc_scale_bits = fui(fc_conv_scale);
-      unsigned fc_shift = 127 + 31 - 32 - (fc_scale_bits >> 23) + 16;
-      unsigned fc_cvt_scale = ((fc_scale_bits >> 9) & 0x7fff) + 1;
-
-      if (operation->truncate_bits > 0)
-         fc_shift--;
-      if (fc_cvt_scale < (1 << 14))
-         fc_cvt_scale |= (1 << 14);
-
-      R_DPU(0x40ac, (uint32_t)((int32_t)task->output_zero_point - 0x80));
-      R_DPU(0x40b0, fc_cvt_scale);   /* OUT_CVT requant scale */
-      R_DPU(0x40b4, fc_shift - 1);   /* OUT_CVT shift */
-   }
+   R_DPU(0x40ac, 0xfffffffe);   /* OUT_CVT offset */
+   R_DPU(0x40b0, 0x00005391);   /* OUT_CVT requant scale */
+   R_DPU(0x40b4, 0x00000019);   /* OUT_CVT shift */
    R_DPU(0x40b8, 0x00003100); /* out_w*out_h */
    R_DPU(0x40bc, 0x00000000);
    R_DPU(0x40c0, 0x04440100);
@@ -424,7 +433,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x40a8, 0x7fffffff);
    R_DPU(0x40ac, (uint32_t)out_offset);          /* OUT_CVT offset */
    R_DPU(0x40b0, cvt_scale);                      /* OUT_CVT scale */
-   R_DPU(0x40b4, shift - 1);                      /* OUT_CVT shift */
+   R_DPU(0x40b4, shift - 1 + rkt_out_shift_add()); /* OUT_CVT shift (+0x80 de-scale) */
    R_DPU(0x40b8, capped ? ow * ((dw ? 3 : 1) * full_oh + win_orows)
                         : ow * full_oh * (dw ? 3 : 1));
    R_DPU(0x40bc, 0x00000000);

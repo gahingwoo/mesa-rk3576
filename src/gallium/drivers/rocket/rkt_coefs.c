@@ -249,6 +249,17 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
       unsigned bufsize = groups * 64 + 0x100;   /* structure + zeroed X2 pad */
       uint8_t *b8;
 
+      /*
+       * A = 0x80 * (sw + bias). The 0x80 (2^7) matches the RK3576 CMAC
+       * accumulator, which runs 2^7 hotter than an unscaled integer conv; the
+       * OUT_CVT shift carries a matching +7 to divide both the conv and this
+       * bias back down (see rkt_out_shift_add). Dropping the 0x80 here was
+       * tried on the board and did not de-saturate (the conv accumulator is
+       * scaled regardless of A), confirming the factor belongs on both terms.
+       * ROCKET_BIAS_NOSCALE=1 drops it for comparison.
+       */
+      int a_scale = getenv("ROCKET_BIAS_NOSCALE") ? 1 : 0x80;
+
       *truncate_bits = 0;
       rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT, bufsize);
       b8 = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
@@ -256,7 +267,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
 
       for (unsigned oc = 0; oc < output_channels; oc++) {
          int32_t sw = calculate_weight_sum(poperation, oc, weights);
-         int32_t A = 0x80 * (sw + biases_in[oc]);
+         int32_t A = a_scale * (sw + biases_in[oc]);
          int16_t B = (int16_t)(0x80 - (int32_t)wt_zp);
          int16_t C = (int16_t)(0x4000 - (in_zp - 0x80) * sw);
          uint8_t *gb = b8 + (oc / 8) * 64;
