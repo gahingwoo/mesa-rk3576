@@ -102,7 +102,7 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x1034, 0x000030ff);   /* out_w*out_h-1 = 12543 */
    R_CNA(0x1038, 0x00000007);
    R_CNA(0x103c, 0x000f0000);
-   R_CNA(0x1040, 0x10000000);
+   R_CNA(0x1040, 0x10000000);   /* CBUF_CON0 — matches the vendor runtime capture */
    R_CNA(0x1044, 0x00e0000f);   /* in_w = 224 */
    R_CNA(0x1048, 0x000e38e0);
    R_CNA(0x104c, 0x40004000);   /* CVT (quant) */
@@ -111,10 +111,16 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x1058, 0xffffff80);
    R_CNA(0x105c, 0xffffff80);
    R_CNA(0x1060, 0x00000000);
-   R_CNA(0x1064, 0x00000000);   /* FC_CON1 DATA_OFFSET=0 (vendor); 0x777 made the
-                                 * CNA fetch the feature from a 1911-off position,
-                                 * so the CMAC convolved garbage -> conv0 output
-                                 * collapsed to +-(one constant) across the map. */
+   /*
+    * FC_CON1 (0x1064) = 0x777, matching the vendor RUNTIME conv0 regcmd (captured
+    * live via the instrumented rknpu, real IOMMU addresses present). An earlier
+    * change zeroed this from a TEMPLATE capture and blamed 0x777 for the +-constant
+    * output, but a register-by-register diff against the live vendor stream shows
+    * 0x777 is the real value: with FC_CON1=0 the CMAC never produces a MAC result
+    * (output stays the bias rail). On RK3576 this DATA_OFFSET is part of the ARGB
+    * first-conv feature addressing, not a bug.
+    */
+   R_CNA(0x1064, 0x00000777);
    R_CNA(0x1068, 0x00000000);
    R_CNA(0x106c, 0x00000000);
    R_CNA(0x1070, 0x00000000);
