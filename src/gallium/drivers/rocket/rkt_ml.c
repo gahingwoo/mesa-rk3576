@@ -506,8 +506,16 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
       compile_operation(subgraph, operation);
    }
 
-   /* RK3576: repack all tasks into one buffer for whole-graph single-job dispatch. */
-   rkt_pack_graph_regcmd(subgraph);
+   /*
+    * RK3576 whole-graph single-job dispatch is disabled: the PC does not iterate
+    * PC_TASK_CONTROL task_number on rocket (one OP_EN runs ~1 task and instant-
+    * dones), so packing the graph into one job just confounds per-layer debug.
+    * Leaving graph_regcmd NULL makes rkt_ml_subgraph_invoke use per-operation
+    * dispatch (one job per layer), so each layer — conv0 in particular — runs as
+    * its own task. rkt_pack_graph_regcmd() is kept for when PC iteration works.
+    */
+   if (0)
+      rkt_pack_graph_regcmd(subgraph);
 
    return &subgraph->base;
 }
