@@ -23,6 +23,22 @@ rkt_out_shift_add(void)
    return s ? (unsigned)atoi(s) : 0;
 }
 
+/*
+ * RK3576 firstconv OUT_CVT board-sweep override. Default = the vendor capture
+ * value (no change). ROCKET_FC_OFFSET / ROCKET_FC_SCALE / ROCKET_FC_SHIFT let
+ * the conv0 requant (DPU 0x40ac/0x40b0/0x40b4) be swept on the board without a
+ * rebuild, to decide whether conv0's flat (distinct=2) output is a real-MAC
+ * being crushed by requant (output lights up when scale is raised / shift
+ * lowered) or a genuine MAC=0 (output stays flat across the whole sweep).
+ * strtoul base 0 accepts 0x.. hex and decimal.
+ */
+static uint32_t
+rkt_env_u32(const char *name, uint32_t def)
+{
+   const char *s = getenv(name);
+   return s ? (uint32_t)strtoul(s, NULL, 0) : def;
+}
+
 static void
 emit_raw(struct util_dynarray *regs, uint32_t target, uint32_t reg,
          uint32_t value)
@@ -193,9 +209,9 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
     * chased to here was actually the CNA FC_CON1=0x777 feature-offset bug below;
     * with that fixed these vendor values are the correct requant.
     */
-   R_DPU(0x40ac, 0xfffffffe);   /* OUT_CVT offset */
-   R_DPU(0x40b0, 0x00005391);   /* OUT_CVT requant scale */
-   R_DPU(0x40b4, 0x00000019);   /* OUT_CVT shift */
+   R_DPU(0x40ac, rkt_env_u32("ROCKET_FC_OFFSET", 0xfffffffe)); /* OUT_CVT offset */
+   R_DPU(0x40b0, rkt_env_u32("ROCKET_FC_SCALE", 0x00005391));  /* OUT_CVT requant scale */
+   R_DPU(0x40b4, rkt_env_u32("ROCKET_FC_SHIFT", 0x00000019));  /* OUT_CVT shift */
    R_DPU(0x40b8, 0x00003100); /* out_w*out_h */
    R_DPU(0x40bc, 0x00000000);
    R_DPU(0x40c0, 0x04440100);

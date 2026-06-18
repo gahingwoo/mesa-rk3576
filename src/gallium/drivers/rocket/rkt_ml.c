@@ -154,6 +154,34 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
          memcpy(dst + g * stride_bytes, src + src_off,
                 task->regcfg_amount * sizeof(uint64_t));
 
+         /*
+          * Replace the per-task in-stream broadcast OP_EN (target 0x81, reg
+          * 0x08, value 0x1d) with FOUR per-unit OP_EN writes. The broadcast
+          * engages the units but it writes reg 0x08, and the PC's own reg 0x08
+          * is PC_OPERATION_ENABLE -> it RESTARTS the PC each task and stalls the
+          * task iteration (PC_TASK_STATUS stuck). Each unit has its own OP_EN at
+          * domain+0x08 (CNA 0x1008, CORE 0x3008, DPU 0x4008, RDMA 0x5008), so
+          * writing those engages the units WITHOUT touching the PC -> the PC can
+          * iterate task_number tasks. The 4 writes go into the broadcast slot +
+          * the next 3 (padding within the stride; the broadcast is the task's
+          * last real entry, the rest of the stride is zero-pad NOPs).
+          */
+         uint64_t *task_dst = (uint64_t *)(dst + g * stride_bytes);
+         static const struct { uint16_t tgt, reg; } unit_open[4] = {
+            { 0x201, 0x1008 }, { 0x801, 0x3008 },
+            { 0x1001, 0x4008 }, { 0x2001, 0x5008 },
+         };
+         for (unsigned e = 0; e < task->regcfg_amount; e++) {
+            if (((task_dst[e] >> 48) & 0xffff) == 0x81 &&
+                (task_dst[e] & 0xffff) == 0x08) {
+               for (int k = 0; k < 4 && (e + k) < stride_amount; k++)
+                  task_dst[e + k] = ((uint64_t)unit_open[k].tgt << 48) |
+                                    ((uint64_t)0x1u << 16) |
+                                    (uint64_t)unit_open[k].reg;
+               break;
+            }
+         }
+
          task->regcfg_addr = graph_addr + g * stride_bytes;
          /*
           * Report the (uniform) REAL amount, not the padded stride: the kernel
@@ -522,14 +550,43 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
    }
 
    /*
-    * RK3576 whole-graph single-job dispatch is disabled: the PC does not iterate
-    * PC_TASK_CONTROL task_number on rocket (one OP_EN runs ~1 task and instant-
-    * dones), so packing the graph into one job just confounds per-layer debug.
-    * Leaving graph_regcmd NULL makes rkt_ml_subgraph_invoke use per-operation
-    * dispatch (one job per layer), so each layer — conv0 in particular — runs as
-    * its own task. rkt_pack_graph_regcmd() is kept for when PC iteration works.
+    * RK3576 whole-graph single-job dispatch -- DISABLED again. Re-enabling it
+    * (even with the per-resume soft-reset now in place) made the kernel re-kick
+    * each task from a mid-graph regcmd address and mis-stride the PC: ALL layers,
+    * conv0 included, went to distinct=1. The vendor runs the whole graph in ONE
+    * PC submit (task_number=N) and its PC iterates task_number off ONE OP_EN with
+    * a commit sequence byte-identical to rocket's -- but rocket's PC stops after
+    * ~1 task. Per-op keeps conv0 working (distinct=163); the chain breaks because
+    * intermediate layers in their own submit don't read their DRAM input. The
+    * remaining work is making rocket's PC actually iterate task_number off one
+    * OP_EN (true whole-graph), not the per-task re-kick. Keep per-op for now.
     */
-   if (0)
+   /*
+    * RK3576 whole-graph single-job dispatch -- DISABLED (back to per-op).
+    * Whole-graph needs the PC to iterate task_number tasks off one OP_EN, but
+    * rocket's units only engage via an in-stream broadcast OP_EN (target 0x81 ->
+    * all units' reg 0x08 = 0x1d), which ALSO hits the PC's reg 0x08 and restarts
+    * the PC each task -> PC_TASK_STATUS stays 0/N, nothing iterates. Stripping
+    * the in-stream OP_EN and pulsing PC_OP_EN=0x1d from the kernel does NOT
+    * engage the units (a plain pc_writel only writes the PC, not the broadcast),
+    * so all units stay at exec_ever=0. The vendor's units engage straight from
+    * the S_POINTER arming (EXECUTER_PP_EN) with NO in-stream OP_EN; rocket's do
+    * not -- that executer-engages-from-arming gap is the single root of both the
+    * whole-graph PC stall AND the per-op first-job ping-pong race, and it is
+    * undocumented HW state. Keep per-op (conv0 computes occasionally) until it's
+    * cracked. The kernel rocket.multitask_poll path + the strip in
+    * rkt_pack_graph_regcmd remain for the next attempt.
+    */
+   /*
+    * RK3576 whole-graph, gated on ROCKET_WHOLE_GRAPH so the DEFAULT stays the
+    * known-good per-op path (normal inference still runs without the env).
+    * The vendor-exact test: ROCKET_WHOLE_GRAPH=1 (this strips the in-stream
+    * OP_EN) + kernel rocket.multitask_poll=1 + rocket.perjob_ppinit=0 (the vendor
+    * never re-inits the PP state per job) + rocket.wg_open=0x1 (vendor PC_OP_EN
+    * pulse) -- let the units engage from the arming the way the vendor's do,
+    * instead of the in-stream broadcast that restarts the PC.
+    */
+   if (getenv("ROCKET_WHOLE_GRAPH"))
       rkt_pack_graph_regcmd(subgraph);
 
    return &subgraph->base;
