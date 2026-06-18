@@ -48,8 +48,21 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
                               !rkt_is_depthwise(poperation) &&
                               input_channels_real <= 4;
 
+   /*
+    * RK3576 pointwise (1x1) conv uses a compact [oc][ic] weight buffer of
+    * ic*oc bytes (= the 0x101c weight-DMA count), not the generic RK3588
+    * oc*ALIGN(ic,32)*2 packing (2x too big + wrong order). Captured from the
+    * board's working weight buffer.
+    */
+   bool is_rk3576_pointwise = soc == RKT_SOC_RK3576 &&
+                              !rkt_is_depthwise(poperation) &&
+                              input_channels_real > 4 &&
+                              weights_width == 1 && weights_height == 1;
+
    if (is_rk3576_firstconv)
       weights_size = weights_width * output_channels_real * 4 * 4;
+   else if (is_rk3576_pointwise)
+      weights_size = input_channels_real * output_channels_real;
    else
       weights_size = weights_width * weights_height * output_channels *
                      ALIGN(input_channels, WEIGHT_ATOMIC_SIZE) * 2;
@@ -148,6 +161,35 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
             }
          }
       }
+
+      if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
+         static int task = 0;
+         rkt_dump_buffer(weights_out, "weights", 0, task++, 0, weights_size);
+      }
+
+      pipe_buffer_unmap(pcontext, transfer_out);
+      pipe_buffer_unmap(pcontext, transfer_in);
+      return rsc;
+   }
+
+   /*
+    * RK3576 pointwise (1x1) weight layout, captured from the board's working
+    * weight buffer with a position-encoded pointwise conv: a plain oc-major,
+    * ic-contiguous buffer
+    *
+    *   buf[oc*IC + ic] = w[oc][ic] - 0x80
+    *
+    * IC*OC bytes total (= the 0x101c weight-DMA count), no atomic padding or
+    * interleave. The generic RK3588 packing below writes oc*ALIGN(ic,32)*2 in a
+    * different order, which the CMAC can't consume on a 1x1 layer.
+    */
+   if (is_rk3576_pointwise) {
+      unsigned ic_n = input_channels_real;
+      unsigned oc_n = output_channels_real;
+
+      for (unsigned oc = 0; oc < oc_n; oc++)
+         for (unsigned ic = 0; ic < ic_n; ic++)
+            weights_out[oc * ic_n + ic] = weights_in[oc][0][0][ic] - 0x80;
 
       if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
          static int task = 0;

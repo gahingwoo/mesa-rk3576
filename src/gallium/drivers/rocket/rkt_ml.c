@@ -476,13 +476,28 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
    }
 
    /* Create input tensors */
+   enum rkt_soc soc = rkt_screen(subgraph->base.context->screen)->soc;
    util_dynarray_foreach (&subgraph->operations, struct rkt_operation,
                           operation) {
-      unsigned input_channels_1 =
-         DIV_ROUND_UP(operation->input_channels, FEATURE_ATOMIC_SIZE) * 2;
-      unsigned input_channels_2 = FEATURE_ATOMIC_SIZE;
-      unsigned input_size = operation->input_width * operation->input_height *
-                            input_channels_1 * input_channels_2;
+      unsigned input_size;
+
+      if (soc == RKT_SOC_RK3576 && !operation->depthwise &&
+          operation->input_channels <= 4) {
+         /*
+          * RK3576 first-conv (ARGB) reads a TIGHT NHWC input -- 3 bytes/pixel,
+          * row-major buf[(h*W+w)*3+c], no 16-byte-atomic padding (captured from
+          * the board's feature BO). The generic atomic layout (32 B/pixel) makes
+          * the CNA read garbage and the conv output collapses to the zero-point.
+          */
+         input_size = operation->input_width * operation->input_height *
+                      operation->input_channels;
+      } else {
+         unsigned input_channels_1 =
+            DIV_ROUND_UP(operation->input_channels, FEATURE_ATOMIC_SIZE) * 2;
+         unsigned input_channels_2 = FEATURE_ATOMIC_SIZE;
+         input_size = operation->input_width * operation->input_height *
+                      input_channels_1 * input_channels_2;
+      }
 
       create_tensor(subgraph, operation->input_index, input_size);
    }
@@ -546,6 +561,26 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
           !operation->addition_input && (operation->add_tensor == -1)) {
          pipe_buffer_copy(pcontext, &input_tensor->base, input, 0, 0,
                           pipe_buffer_size(input));
+      } else if (screen->soc == RKT_SOC_RK3576 && !operation->depthwise &&
+                 input_channels <= 4) {
+         /*
+          * RK3576 first-conv: copy the NHWC image into the input BO TIGHT and
+          * RAW -- buf[(h*W+w)*3+c] = input[(h*W+w)*3+c], 3 bytes/pixel, no atomic
+          * padding and no -0x80 centering (the captured feature BO holds the raw
+          * pixel bytes; the CNA subtracts the input zero-point itself).
+          */
+         struct pipe_transfer *transfer_out;
+         uint8_t *map = pipe_buffer_map(pcontext, &input_tensor->base,
+                                        PIPE_MAP_WRITE, &transfer_out);
+
+         memcpy(map, inputs[i],
+                operation->input_width * operation->input_height *
+                input_channels);
+         pipe_buffer_unmap(pcontext, transfer_out);
+
+         if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS))
+            rkt_dump_buffer(map, "input", 0, 0, 0,
+                            rkt_get_tensor(subgraph, input_idxs[i])->bo_size);
       } else {
          unsigned input_width = operation->input_width;
          unsigned input_height = operation->input_height;
