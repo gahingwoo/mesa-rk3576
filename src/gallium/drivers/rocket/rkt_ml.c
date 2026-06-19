@@ -171,13 +171,39 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
             { 0x201, 0x1008 }, { 0x801, 0x3008 },
             { 0x1001, 0x4008 }, { 0x2001, 0x5008 },
          };
+         /*
+          * ROCKET_STRIP_OPEN: FULLY strip the in-stream OP_EN (zero the broadcast
+          * slot to a NOP,RATHER than replace it with the 4 per-unit OP_EN writes).
+          * This reproduces the EXACT vendor regcmd (pure config, no in-stream OP_EN)
+          * so the units must engage from the kernel's single PC_OP_EN=0x1 pulse +
+          * S_POINTER arming alone -- the vendor's proven path (post-op1 fingerprint:
+          * every unit S_POINTER -> 0001000f with unit OP_EN 0x_008 staying 0). If
+          * bit16 engages with this, the per-unit-OP_EN workaround is unnecessary and
+          * the PC iterates; if not, engage needs HW state no register carries.
+          */
+         bool do_strip = getenv("ROCKET_STRIP_OPEN") != NULL;
+         /*
+          * ROCKET_UNIT_OPEN: the VALUE written to each unit's OP_EN (default 0x1).
+          * STRIP proved bit16 engages from the pulse but the units never COMPLETE
+          * (PC stuck OP_EN=1, 0/29 tasks, conv0 unwritten) -- so the in-stream OP_EN
+          * drives completion, not just engage. The per-op broadcast that DOES
+          * complete writes 0x1d (the RKNPU enable_mask), while the per-unit path used
+          * only 0x1 (reaches 1/29 then stalls). Try 0x1d per-unit to give the units
+          * the full enable the broadcast gives them, without touching the PC's 0x08.
+          */
+         const char *uo = getenv("ROCKET_UNIT_OPEN");
+         uint32_t unit_open_val = uo ? (uint32_t)strtoul(uo, NULL, 0) : 0x1u;
          for (unsigned e = 0; e < task->regcfg_amount; e++) {
             if (((task_dst[e] >> 48) & 0xffff) == 0x81 &&
                 (task_dst[e] & 0xffff) == 0x08) {
-               for (int k = 0; k < 4 && (e + k) < stride_amount; k++)
-                  task_dst[e + k] = ((uint64_t)unit_open[k].tgt << 48) |
-                                    ((uint64_t)0x1u << 16) |
-                                    (uint64_t)unit_open[k].reg;
+               if (do_strip) {
+                  task_dst[e] = 0; /* NOP: tgt=0 reg=0 val=0 */
+               } else {
+                  for (int k = 0; k < 4 && (e + k) < stride_amount; k++)
+                     task_dst[e + k] = ((uint64_t)unit_open[k].tgt << 48) |
+                                       ((uint64_t)unit_open_val << 16) |
+                                       (uint64_t)unit_open[k].reg;
+               }
                break;
             }
          }
