@@ -445,14 +445,19 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x404c, 0x7fffffff);
    R_DPU(0x4050, dw ? 0x00013133 : 0x80011111);
    /*
-    * BS_OW_OP = 0x80 - wt_zp: the weight-zero-point per-pixel correction operand.
-    * BS_OW_CFG (0x4050) already has OW_SRC=1 (reads this register), but RK3576 left
-    * the register itself unset (=0) -> no wt_zp correction -> the conv accumulator
-    * carried an uncorrected (wt_zp-0x80)*Sum(in-0x80) per output pixel, doubling the
-    * spread and saturating. RK3588 sets exactly this (DPU_BS_OW_OP). One-line fix.
+    * BS_CFG (0x4040): the RK3576 emitter never set this, so BS_RELU_BYPASS (bit 6)
+    * defaults to 0 -> the BS stage applies a RELU, clamping the negative half of a
+    * conv WITHOUT a fused activation to out_zp (output min pinned at out_zp in every
+    * run, masking everything else). For fused_activation==NONE the RELU must be
+    * bypassed. ROCKET_BS_CFG lets us sweep the exact value (bit6=RELU_BYPASS,
+    * bit4=MUL_BYPASS, bit1=ALU_BYPASS, bits16-19=ALU_ALGO) to find the safe one that
+    * keeps the bias(ALU)/scale(MUL) path working while bypassing the RELU.
     */
-   if (getenv("ROCKET_BS_OW_OP"))
-      R_DPU(0x4054, (uint32_t)((0x80 - (int)task->weights_zero_point) & 0xffff));
+   {
+      const char *bscfg = getenv("ROCKET_BS_CFG");
+      if (bscfg)
+         R_DPU(0x4040, (uint32_t)strtoul(bscfg, NULL, 0));
+   }
    R_DPU(0x4058, 0x80000000);
    R_DPU(0x405c, 0x7fffffff);
    R_DPU(0x4060, 0x00000903);
