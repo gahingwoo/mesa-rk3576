@@ -34,6 +34,10 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
     * (nonexistent-input) lanes become the neutral weight (raw=wt_zp -> 0).
     */
    int wt_sub = getenv("ROCKET_WT_ZP") ? (int)zero_point : 0x80;
+   /* pad (nonexistent-input) lanes are separately controlled: the WT_ZP run showed
+    * they are LIVE (changing them moved per-pixel variance), so isolate them from the
+    * real-weight change. ROCKET_WT_ZP_PAD makes the pad lanes the neutral weight (0). */
+   int pad_sub = getenv("ROCKET_WT_ZP_PAD") ? (int)zero_point : 0x80;
    struct pipe_transfer *transfer_in, *transfer_out;
    void *map =
       pipe_buffer_map(pcontext, poperation->conv.weight_tensor->resource,
@@ -281,7 +285,7 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
                      else if (ic >= input_channels_real) {
                         if (ic2 < 16 || (input_channels_real % 32) > 16)
                            weights_out[n++] =
-                              (uint8_t)(zero_point - wt_sub); /* neutral lane: 0 when packing w-wt_zp */
+                              (uint8_t)(zero_point - pad_sub); /* neutral lane (0) only with ROCKET_WT_ZP_PAD */
                      } else
                         weights_out[n++] = weights_in[oc][x][y][ic] -
                                            wt_sub; /* w - wt_zp (or legacy w - 0x80) */
