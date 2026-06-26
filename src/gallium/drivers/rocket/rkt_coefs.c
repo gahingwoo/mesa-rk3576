@@ -504,9 +504,17 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
              * the 2^14 was the over-scale; if it collapses to out_zp, the HW does shift
              * and C=0x4000 was right (bug elsewhere).
              */
+            /*
+             * C is the per-channel scale RATIO (max-scale channel = 1.0) applied by the
+             * BS stage, which then shifts right by 4 (Q4) -- so 1.0 = 16, NOT 0x4000.
+             * Emitting Q14 (16384*rel) over-scaled by 2^10 and railed the output; Q4
+             * (16*rel) gives 93.8% byte-exact vs the relu reference on conv2d-cal. The
+             * absolute scale lives in the OUT_CVT cvt_scale (which already = conv_scale).
+             * NB Q4 is coarse for per-axis (1/16 ratio steps); fine if per-tensor (rel=1).
+             */
             const char *cval = getenv("ROCKET_C_VALUE");
             *C = cval ? (int16_t)strtol(cval, NULL, 0)
-                      : (int16_t)(16384.0f * rel + 0.5f);
+                      : (int16_t)(16.0f * rel + 0.5f);
          }
 
          /*
