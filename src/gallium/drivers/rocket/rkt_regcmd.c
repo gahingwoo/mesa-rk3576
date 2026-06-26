@@ -463,7 +463,22 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x40a8, 0x7fffffff);
    R_DPU(0x40ac, (uint32_t)out_offset);          /* OUT_CVT offset */
    R_DPU(0x40b0, cvt_scale);                      /* OUT_CVT scale */
-   R_DPU(0x40b4, shift - 1 + rkt_out_shift_add()); /* OUT_CVT shift (+0x80 de-scale) */
+   {
+      /*
+       * requant-vs-MAC diagnostic knob. ROCKET_OUT_SHIFT_ABS=N forces the OUT_CVT
+       * shift to an ABSOLUTE N (small N = max amplify, no negative-wrap risk),
+       * to decide whether the zero-rail is a non-zero MAC crushed by requant
+       * (output lights up as the shift drops) or a genuine empty MAC (stays out_zp
+       * across the whole sweep). Also prints the computed shift for reference.
+       */
+      const char *abs_s = getenv("ROCKET_OUT_SHIFT_ABS");
+      uint32_t shift_val =
+         abs_s ? (uint32_t)atoi(abs_s) : (shift - 1 + rkt_out_shift_add());
+      fprintf(stderr,
+              "rocket: OUT_CVT computed_shift=%d scale=0x%x -> emitting shift=%u\n",
+              (int)shift - 1, cvt_scale, shift_val);
+      R_DPU(0x40b4, shift_val); /* OUT_CVT shift (+0x80 de-scale) */
+   }
    R_DPU(0x40b8, ow * ((dw ? 4 : 2) * full_oh - win_orows));
    R_DPU(0x40bc, 0x00000000);
    R_DPU(0x40c0, 0x04440100);
