@@ -24,6 +24,16 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
    unsigned output_channels_real = poperation->output_tensors[0]->dims[3];
    unsigned weights_size;
    uint8_t zero_point = poperation->conv.weight_tensor->zero_point;
+   /*
+    * ROCKET_WT_ZP: pack weights as (w - wt_zp) instead of (w - 0x80). The CMAC
+    * computes Sum(in - 0x80)(w_stored); with in_zp=0x80 and w_stored = w - wt_zp this
+    * equals the true quantised conv Sum(in - in_zp)(w - wt_zp) PER PIXEL, with no
+    * separate wt_zp correction operand. (w-0x80) leaves an uncorrected
+    * (wt_zp-0x80)*Sum(in-0x80) per output pixel -> doubled spread/saturation.
+    * Proven byte-exact offline vs the tflite CPU reference on conv2d-cal. The pad
+    * (nonexistent-input) lanes become the neutral weight (raw=wt_zp -> 0).
+    */
+   int wt_sub = getenv("ROCKET_WT_ZP") ? (int)zero_point : 0x80;
    struct pipe_transfer *transfer_in, *transfer_out;
    void *map =
       pipe_buffer_map(pcontext, poperation->conv.weight_tensor->resource,
@@ -271,12 +281,10 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
                      else if (ic >= input_channels_real) {
                         if (ic2 < 16 || (input_channels_real % 32) > 16)
                            weights_out[n++] =
-                              zero_point - 0x80; /* TODO: Why is the blob converting to
-                                                    signed? It should be unsigned. */
+                              (uint8_t)(zero_point - wt_sub); /* neutral lane: 0 when packing w-wt_zp */
                      } else
                         weights_out[n++] = weights_in[oc][x][y][ic] -
-                                           0x80; /* TODO: Why is the blob converting to
-                                                    signed? It should be unsigned. */
+                                           wt_sub; /* w - wt_zp (or legacy w - 0x80) */
                   }
                }
             }

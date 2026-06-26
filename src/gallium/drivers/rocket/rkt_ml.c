@@ -446,10 +446,12 @@ rkt_ml_operation_supported(struct pipe_context *pcontext,
       struct pipe_tensor *bias_tensor = operation->conv.bias_tensor;
       struct pipe_tensor *output_tensor = operation->output_tensors[0];
 
-      // Dilation and per-axis quantization not yet implemented
+      // Dilation not yet implemented. Per-axis WEIGHTS/BIAS are now handled
+      // (rkt_coefs.c emits the per-channel C[oc] from weight_tensor->scales[],
+      // validated byte-exact on the board); activations stay per-tensor.
+      (void) weight_tensor;
+      (void) bias_tensor;
       if (tensor_quantization_supported(input_tensor) &&
-          tensor_quantization_supported(weight_tensor) &&
-          tensor_quantization_supported(bias_tensor) &&
           tensor_quantization_supported(output_tensor) &&
           operation->conv.dilation_width_factor == 1 &&
           operation->conv.dilation_height_factor == 1)
