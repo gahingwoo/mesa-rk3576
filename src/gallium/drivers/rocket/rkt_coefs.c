@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "util/u_inlines.h"
+#include "util/half_float.h"
 
 #include "rkt_coefs.h"
 #include "rkt_ml.h"
@@ -38,6 +39,47 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
    output_channels = ALIGN(output_channels, 2);
    if (rkt_is_depthwise(poperation))
       output_channels = 1;
+
+   /*
+    * ROCKET_FP16: bypass the int8 SDP requant blob entirely (the value-dependent
+    * coefficient float surface is not derivable). Dequantise the int8 weights to
+    * fp16 and lay them out in allbilly's kh-major order
+    *   [oc/16][ic/32][ky][kx][16 oc][32 ic], fp16 (2 bytes)
+    * which the CMAC reads in fp16 precision (CORE_MISC_CFG=2<<8). The conv runs in
+    * fp16; the only requant left is the per-channel OUT_CVT (derivable), set in
+    * rkt_regcmd.c. See FINDINGS-FLOATSURFACE.md: fp16 is the upstreamable path.
+    */
+   if (getenv("ROCKET_FP16") && !rkt_is_depthwise(poperation)) {
+      unsigned aic = ALIGN(input_channels_real, 32);
+      unsigned oc16 = ALIGN(output_channels_real, 16);
+      weights_size = oc16 * aic * weights_width * weights_height * 2;
+      rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT,
+                               weights_size);
+      uint16_t *wo = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
+      memset(wo, 0, weights_size);
+      const float *wsc = poperation->conv.weight_tensor->scales; /* per-axis */
+      float wt_sc = poperation->conv.weight_tensor->scale;       /* per-tensor */
+      unsigned p = 0;
+      for (unsigned ocb = 0; ocb < oc16; ocb += 16)
+         for (unsigned icb = 0; icb < aic; icb += 32)
+            for (unsigned ky = 0; ky < weights_height; ky++)
+               for (unsigned kx = 0; kx < weights_width; kx++)
+                  for (unsigned o = 0; o < 16; o++)
+                     for (unsigned i = 0; i < 32; i++) {
+                        unsigned oc = ocb + o, ic = icb + i;
+                        float v = 0.0f;
+                        if (oc < output_channels_real &&
+                            ic < input_channels_real) {
+                           float sc = wsc ? wsc[oc] : wt_sc;
+                           v = ((int)weights_in[oc][kx][ky][ic] -
+                                (int)zero_point) * sc;
+                        }
+                        wo[p++] = _mesa_float_to_half(v);
+                     }
+      pipe_buffer_unmap(pcontext, transfer_out);
+      pipe_buffer_unmap(pcontext, transfer_in);
+      return rsc;
+   }
 
    /*
     * RK3576 first-conv (ARGB, <=4 real input channels) uses a dedicated 1536-byte
@@ -345,11 +387,30 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
     * old single-uint32-per-channel bias left this uncompensated, so every layer
     * with an asymmetric weight zero point drifted/saturated.
     */
-   if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576) {
+   if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576 &&
+       !getenv("ROCKET_RK3588_SDP")) {
       unsigned wt_zp = poperation->conv.weight_tensor->zero_point;
       int32_t in_zp = poperation->input_tensors[0]->zero_point;
       unsigned groups = DIV_ROUND_UP(output_channels, 8);
-      unsigned bufsize = groups * 64 + 0x100;   /* structure + zeroed X2 pad */
+      /*
+       * The DPU_RDMA reads a per-channel BS *float* surface from 0x5024 (=
+       * bias + groups*64) for ALL output channels. The vendor's buffer for this
+       * conv is 20800B; ours was groups*64+0x100 = 1280B, so the RDMA read ran
+       * ~19.5KB past the BO end -> IOMMU fault / RDMA stall -> the CMAC read zero
+       * weights (core wt_rd=0) = the wall. Size the BO to cover the read: the int
+       * A/B/C table (groups*64) plus a float region bounded by the full weight
+       * count (the float surface can hold no more floats than there are weights).
+       * The float content stays zeroed here -- filling it with the dequant-weight
+       * surface is a separate TODO; this only stops the out-of-bounds stall.
+       */
+      unsigned wt_elems = poperation->conv.weight_tensor->dims[0] *
+                          poperation->conv.weight_tensor->dims[1] *
+                          poperation->conv.weight_tensor->dims[2] *
+                          poperation->conv.weight_tensor->dims[3];
+      /* The vendor float surface is ~5192 floats regardless of conv size, so for
+       * small (e.g. 1x1) convs wt_elems alone under-allocates and the SDP reads
+       * past the BO -> stall. Floor the float region generously. */
+      unsigned bufsize = groups * 64 + MAX2(wt_elems, 8192) * sizeof(float) + 0x100;
       uint8_t *b8;
 
       /*
@@ -368,17 +429,103 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
       b8 = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
       memset(b8, 0, bufsize);
 
-      for (unsigned oc = 0; oc < output_channels; oc++) {
-         int32_t sw = calculate_weight_sum(poperation, oc, weights);
-         int32_t A = a_scale * (sw + biases_in[oc]);
-         int16_t B = (int16_t)(0x80 - (int32_t)wt_zp);
-         int16_t C = (int16_t)(0x4000 - (in_zp - 0x80) * sw);
-         uint8_t *gb = b8 + (oc / 8) * 64;
-         unsigned i = oc % 8;
+      const char *bf = getenv("ROCKET_BIAS_FILE");
+      if (bf) {
+         /* MILESTONE: load the known-good vendor BS surface verbatim, to confirm
+          * the live Teflon path computes a correct conv given the right bytes. */
+         FILE *f = fopen(bf, "rb");
+         if (f) {
+            size_t n = fread(b8, 1, bufsize, f);
+            fclose(f);
+            fprintf(stderr, "rocket: loaded %zu bias bytes from %s\n", n, bf);
+         } else {
+            fprintf(stderr, "rocket: ROCKET_BIAS_FILE %s: open failed\n", bf);
+         }
+      } else {
+         /*
+          * Interleaved [8x int32 A | 8x int16 B | 8x int16 C] per 8-oc group --
+          * the layout the RK3576 SDP wants, matched byte-for-byte to the vendor's
+          * captured buffer for position-encoded per-axis convs. A and B were
+          * already right:
+          *    A[oc] = 0x80 * (sum_kernel(wq - wt_zp) + bias[oc])  (a_scale*(sw+bias))
+          *    B     = 0x80 - wt_zp
+          * The missing piece is C, the per-channel requant multiplier, validated
+          * byte-exact on the board (pw_oc/pw_ic, 256/256):
+          *    C[oc] = round(2^14 * wt_sc[oc] / max_oc(wt_sc))
+          * It is *relative* (the max-scale channel = 0x4000); the absolute scale
+          * rides the per-layer OUT_CVT shift. For a per-tensor conv every scale is
+          * equal -> C = 0x4000 for all channels. The float surface (@groups*64)
+          * stays zeroed -- the board test is whether ABC alone now computes, i.e.
+          * whether that surface is even load-bearing once C is correct.
+          */
+         const float *wscales = poperation->conv.weight_tensor->scales;
+         float max_sc = wscales ? wscales[0] : 1.0f;
+         if (wscales)
+            for (unsigned oc = 1; oc < output_channels; oc++)
+               if (wscales[oc] > max_sc)
+                  max_sc = wscales[oc];
 
-         *(int32_t *)(gb + 0 + i * 4) = A;
-         *(int16_t *)(gb + 32 + i * 2) = B;
-         *(int16_t *)(gb + 48 + i * 2) = C;
+         for (unsigned oc = 0; oc < output_channels; oc++) {
+            int32_t sw = calculate_weight_sum(poperation, oc, weights);
+            unsigned g = oc / 8, i = oc % 8;
+            int32_t *A = (int32_t *)(b8 + g * 64 + i * 4);
+            int16_t *B = (int16_t *)(b8 + g * 64 + 32 + i * 2);
+            int16_t *C = (int16_t *)(b8 + g * 64 + 48 + i * 2);
+            float rel = wscales ? (wscales[oc] / max_sc) : 1.0f;
+            *A = a_scale * (sw + biases_in[oc]);
+            *B = (int16_t)(0x80 - (int)wt_zp);
+            *C = (int16_t)(16384.0f * rel + 0.5f);
+         }
+
+         /*
+          * (b) board test: the zeroed float surface stalls the SDP (core
+          * wt_rd=0) -- it is load-bearing. Fill it with a DERIVABLE candidate
+          * (the dense dequant weights) to ask whether a correct ABC + any valid
+          * derivable surface computes, or whether the vendor's exact (blob)
+          * tiling is required. ROCKET_FS_ZERO=1 reverts to the zeroed surface.
+          */
+         if (getenv("ROCKET_FS_SKELETON")) {
+            /*
+             * DERIVABLE SKELETON ONLY: the in_sc constant block + the per-channel
+             * bias array (= -bias_float[oc]); the data-dependent weight scatter is
+             * left zeroed. Tests whether that scatter is load-bearing or whether
+             * the engine computes on the skeleton alone (=> per-axis fully
+             * derivable). Offsets are the captured layout of the 16->128 pointwise
+             * float surface (bias contiguous @ slot 2674+oc; in_sc block @1216).
+             */
+            float *fs = (float *)(b8 + groups * 64);
+            unsigned fcap = (bufsize - groups * 64) / sizeof(float);
+            float in_sc = poperation->input_tensors[0]->scale;
+            const float *wsc = poperation->conv.weight_tensor->scales;
+            for (unsigned i = 1216; i < 1216 + 1456 && i < fcap; i++)
+               fs[i] = in_sc;
+            for (unsigned oc = 0; oc < output_channels; oc++) {
+               float wt = wsc ? wsc[oc] : poperation->conv.weight_tensor->scale;
+               unsigned slot = 2674 + oc;
+               if (slot < fcap)
+                  fs[slot] = -(float)biases_in[oc] * in_sc * wt;
+            }
+         } else if (!getenv("ROCKET_FS_ZERO")) {
+            const float *wsc = poperation->conv.weight_tensor->scales; /* per-axis */
+            float wt_sc = poperation->conv.weight_tensor->scale;
+            unsigned iw = poperation->conv.weight_tensor->dims[1];
+            unsigned ih = poperation->conv.weight_tensor->dims[2];
+            unsigned icn = poperation->input_tensors[0]->dims[3];
+            int8_t (*wqi)[iw][ih][icn] = weights;  /* per-axis weights: int8, wt_zp=0 */
+            uint8_t (*wqu)[iw][ih][icn] = weights; /* per-tensor weights: uint8 */
+            float *fs = (float *)(b8 + groups * 64);
+            unsigned fcap = (bufsize - groups * 64) / sizeof(float);
+            unsigned fi = 0;
+            for (unsigned oc = 0; oc < output_channels; oc++) {
+               float sc = wsc ? wsc[oc] : wt_sc;
+               for (unsigned x = 0; x < iw; x++)
+                  for (unsigned y = 0; y < ih; y++)
+                     for (unsigned c = 0; c < icn; c++)
+                        if (fi < fcap)
+                           fs[fi++] = wsc ? sc * (int)wqi[oc][x][y][c]
+                                          : wt_sc * ((int)wqu[oc][x][y][c] - (int)wt_zp);
+            }
+         }
       }
 
       if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
