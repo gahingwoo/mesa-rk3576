@@ -461,7 +461,16 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x409c, 0x00000000);
    R_DPU(0x40a4, 0x80000000);
    R_DPU(0x40a8, 0x7fffffff);
-   R_DPU(0x40ac, (uint32_t)out_offset);          /* OUT_CVT offset */
+   {
+      /*
+       * OUT_CVT offset override (additive, in output units). After dropping the
+       * 0x80 from A (ROCKET_BIAS_NOSCALE) the output sits ~0x80 too high (min
+       * clips at out_zp, the negative half lost) -- the requant offset must
+       * re-align to out_zp. ROCKET_OUT_OFFSET=N forces it to test that.
+       */
+      const char *oo = getenv("ROCKET_OUT_OFFSET");
+      R_DPU(0x40ac, oo ? (uint32_t)atoi(oo) : (uint32_t)out_offset);
+   }
    R_DPU(0x40b0, cvt_scale);                      /* OUT_CVT scale */
    {
       /*
