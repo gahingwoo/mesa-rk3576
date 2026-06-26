@@ -472,7 +472,16 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
             int16_t *B = (int16_t *)(b8 + g * 64 + 32 + i * 2);
             int16_t *C = (int16_t *)(b8 + g * 64 + 48 + i * 2);
             float rel = wscales ? (wscales[oc] / max_sc) : 1.0f;
-            *A = a_scale * (sw + biases_in[oc]);
+            /*
+             * bias-formula variant scan (per-channel A term is the bug: A>0
+             * channels saturate, perfectly tracking sign(sw+bias)). For in_zp=0x80
+             * the input-zp weight-sum correction is 0, so Tomeu's RK3588 bias is just
+             * bias_in -- the `sw` here may be spurious. ROCKET_BIAS_NOSW drops it
+             * (V1); ROCKET_BIAS_NOSCALE drops the 0x80 a_scale (V2); both = Tomeu (V3).
+             */
+            int32_t bterm =
+               getenv("ROCKET_BIAS_NOSW") ? biases_in[oc] : (sw + biases_in[oc]);
+            *A = a_scale * bterm;
             *B = (int16_t)(0x80 - (int)wt_zp);
             *C = (int16_t)(16384.0f * rel + 0.5f);
          }
