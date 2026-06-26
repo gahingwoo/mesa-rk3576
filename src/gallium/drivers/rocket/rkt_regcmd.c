@@ -444,6 +444,15 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x4048, 0x80000000);
    R_DPU(0x404c, 0x7fffffff);
    R_DPU(0x4050, dw ? 0x00013133 : 0x80011111);
+   /*
+    * BS_OW_OP = 0x80 - wt_zp: the weight-zero-point per-pixel correction operand.
+    * BS_OW_CFG (0x4050) already has OW_SRC=1 (reads this register), but RK3576 left
+    * the register itself unset (=0) -> no wt_zp correction -> the conv accumulator
+    * carried an uncorrected (wt_zp-0x80)*Sum(in-0x80) per output pixel, doubling the
+    * spread and saturating. RK3588 sets exactly this (DPU_BS_OW_OP). One-line fix.
+    */
+   if (getenv("ROCKET_BS_OW_OP"))
+      R_DPU(0x4054, (uint32_t)((0x80 - (int)task->weights_zero_point) & 0xffff));
    R_DPU(0x4058, 0x80000000);
    R_DPU(0x405c, 0x7fffffff);
    R_DPU(0x4060, 0x00000903);
