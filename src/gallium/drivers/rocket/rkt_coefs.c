@@ -495,7 +495,18 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                getenv("ROCKET_BIAS_NOSW") ? biases_in[oc] : (sw + biases_in[oc]);
             *A = a_scale * bterm;
             *B = (int16_t)(0x80 - (int)wt_zp);
-            *C = (int16_t)(16384.0f * rel + 0.5f);
+            /*
+             * C is a Q14 per-channel scale ratio (=0x4000 for the max-scale channel).
+             * If the HW does NOT apply a built-in >>14 after the BS C-multiply, this
+             * 2^14 compounds with the OUT_CVT cvt_scale -> ~2^14 over-scale -> the
+             * output rails (binary, amplitude-invariant). ROCKET_C_VALUE forces C so we
+             * can test: C=1 -> if output de-saturates/correct, the >>14 is missing and
+             * the 2^14 was the over-scale; if it collapses to out_zp, the HW does shift
+             * and C=0x4000 was right (bug elsewhere).
+             */
+            const char *cval = getenv("ROCKET_C_VALUE");
+            *C = cval ? (int16_t)strtol(cval, NULL, 0)
+                      : (int16_t)(16384.0f * rel + 0.5f);
          }
 
          /*
