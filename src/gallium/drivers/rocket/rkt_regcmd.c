@@ -343,6 +343,18 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    if (cvt_scale < (1 << 14))
       cvt_scale |= (1 << 14);
    int32_t out_offset = (int32_t)task->output_zero_point - 0x80;
+   /*
+    * ROCKET_CVT_DOWN=T: the OUT_CVT does (temp * cvt_scale) >> shift in (apparently)
+    * signed int32; with cvt_scale ~2^15 and the relu'd accumulator up to ~2^18 the
+    * product exceeds 2^31 and wraps for the high-output (~7%) pixels (confirmed: the
+    * overflow fraction == the residual error vs the relu reference). RK3576 has no
+    * accumulator pre-truncate register, so scale cvt_scale down by T bits and the shift
+    * by T -- math-identical while cvt_scale stays divisible (32052>>2=8013, *4=32052),
+    * keeping temp*cvt_scale under int32.
+    */
+   unsigned cvt_down = rkt_env_u32("ROCKET_CVT_DOWN", 0);
+   cvt_scale >>= cvt_down;
+   shift -= cvt_down;
 
 #define R_CNA(reg, val)  emit_raw(regs, 0x201, (reg), (val))
 #define R_CORE(reg, val) emit_raw(regs, 0x801, (reg), (val))
