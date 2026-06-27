@@ -418,7 +418,16 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
                         : (dw ? (capped ? (wnum > 0 ? 0x01010100 : 0x01000101)
                                         : 0x01010101)
                               : 0));
-   R_CNA(0x1084, 0xffffff80);
+   /*
+    * CNA pad value = input_zero_point - 0x80 (the value the CMAC sees for padded taps,
+    * so a padded tap contributes 0 like tflite SAME padding). This was hardcoded to
+    * 0xffffff80 (-128), which is correct ONLY for in_zp=0 (image input, e.g. vendor
+    * conv0) and pads with the wrong value for any in_zp!=0 -> the output border ring was
+    * wrong (the entire ~6% residual on conv2d-cal, in_zp=128 -> should be 0).
+    */
+   R_CNA(0x1084, getenv("ROCKET_PAD_CON")
+                    ? rkt_env_u32("ROCKET_PAD_CON", 0)
+                    : (uint32_t)((int32_t)task->input_zero_point - 0x80));
    R_CNA(0x1088, feature_addr);
    R_CNA(0x108c, 0x000f000f);
    R_CNA(0x1090, inw * 4);
