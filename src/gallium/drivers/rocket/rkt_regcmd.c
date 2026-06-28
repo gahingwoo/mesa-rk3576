@@ -98,11 +98,16 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
 #define R_RDMA(reg, val) emit_raw(regs, 0x2001, (reg), (val))
 
    /* S_POINTER arming for all four units (POINTER=0, PP enabled). */
-   R_CNA(0x1004, 0x0000000e);
-   R_CORE(0x3004, 0x0000000e);
+   /* S_POINTER per task. 0x0e = ping-pong ON (producer/executer auto-alternate group
+    * each task) -> on the multi-task graph they desync and the geometry lands in a group
+    * the executer never reads -> tasks after the first run on h=0/w=0 (zero output). The
+    * vendor pins group 0 every task. ROCKET_SPTR overrides (0x00 = no PP, group 0 fixed). */
+   uint32_t sptr = rkt_env_u32("ROCKET_SPTR", 0x0000000e);
+   R_CNA(0x1004, sptr);
+   R_CORE(0x3004, sptr);
    R_CNA(0x1038, 0x00000007);
-   R_DPU(0x4004, 0x0000000e);
-   R_RDMA(0x5004, 0x0000000e);
+   R_DPU(0x4004, sptr);
+   R_RDMA(0x5004, sptr);
 
    /* CNA config block. */
    R_CNA(0x100c, 0x2000a006);
@@ -372,11 +377,16 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * group: the units engaged but the DPU wrote nothing (garbage cube, DST read
     * back as the width field) and every layer after the first produced zeros.
     */
-   R_CNA(0x1004, 0x0000000e);
-   R_CORE(0x3004, 0x0000000e);
+   /* S_POINTER per task. 0x0e = ping-pong ON (producer/executer auto-alternate group
+    * each task) -> on the multi-task graph they desync and the geometry lands in a group
+    * the executer never reads -> tasks after the first run on h=0/w=0 (zero output). The
+    * vendor pins group 0 every task. ROCKET_SPTR overrides (0x00 = no PP, group 0 fixed). */
+   uint32_t sptr = rkt_env_u32("ROCKET_SPTR", 0x0000000e);
+   R_CNA(0x1004, sptr);
+   R_CORE(0x3004, sptr);
    R_CNA(0x1038, 0x00000007);
-   R_DPU(0x4004, 0x0000000e);
-   R_RDMA(0x5004, 0x0000000e);
+   R_DPU(0x4004, sptr);
+   R_RDMA(0x5004, sptr);
 
    /* CNA (verified geometry/channel formulas; CVT = bypass; quant via DPU). */
    R_CNA(0x100c, dw ? 0x1 : 0x0);
