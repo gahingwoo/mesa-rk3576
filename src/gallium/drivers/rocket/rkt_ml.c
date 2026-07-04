@@ -220,6 +220,34 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
             }
          }
 
+         /*
+          * ROCKET_NEXTPTR (RK3576 next-pointer experiment): chain this task to the
+          * next through the trailer the fill emitted — PC BASE_ADDRESS (reg 0x10) =
+          * the next task's packed address, PC REGISTER_AMOUNTS (reg 0x14) = the
+          * next task's fetch amount. If the RK3576 PC follows next-pointers (like
+          * RK3588), one OP_EN walks the whole packed graph, each task run in the
+          * committing mode instead of the task_number>=2 iteration that walls. No
+          * unit register uses reg 0x10/0x14, so the scan is unambiguous. Uniform
+          * stride: next addr = graph_addr + (g+1)*stride_bytes; amount = the same
+          * PC_DATA_AMOUNT the kernel derives from max_amount. Last task: leave 0.
+          */
+         if (getenv("ROCKET_NEXTPTR")) {
+            uint64_t *td = (uint64_t *)(dst + (size_t)g * stride_bytes);
+            uint32_t next_addr =
+               (g + 1 < total_tasks)
+                  ? (uint32_t)(graph_addr + (uint64_t)(g + 1) * stride_bytes)
+                  : 0;
+            uint32_t next_amt =
+               (g + 1 < total_tasks) ? ((max_amount + 4 + 2 - 1) / 2 - 1) : 0;
+            for (unsigned e = 0; e < max_amount; e++) {
+               uint16_t r = (uint16_t)(td[e] & 0xffff);
+               if (r == 0x10) /* PC BASE_ADDRESS: next-data-address */
+                  td[e] |= (uint64_t)next_addr << 16;
+               else if (r == 0x14) /* PC REGISTER_AMOUNTS: next-data-amount */
+                  td[e] |= (uint64_t)next_amt << 16;
+            }
+         }
+
          task->regcfg_addr = graph_addr + g * stride_bytes;
          /*
           * Report the (uniform) REAL amount, not the padded stride: the kernel

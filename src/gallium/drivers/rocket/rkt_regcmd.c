@@ -259,6 +259,13 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x5078, 0x00000000);
    R_RDMA(0x507c, 0x00000000);
 
+   /* ROCKET_NEXTPTR: RK3588-style next-pointer trailer (see fill_regcmd_rk3576_normal)
+    * before the op_en, so conv0 (task 0) chains to task 1. Packer fills the values. */
+   if (getenv("ROCKET_NEXTPTR")) {
+      EMIT(REG_PC_BASE_ADDRESS, 0);
+      EMIT(REG_PC_REGISTER_AMOUNTS, 0);
+   }
+
    /* Broadcast op_en (target 0x81): start all units. Kernel also pulses PC_OP_EN. */
    emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x1d);
 
@@ -636,6 +643,20 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x506c, 0x00000000);
    R_RDMA(0x5078, 0x00000000);
    R_RDMA(0x507c, 0x00000000);
+
+   /*
+    * ROCKET_NEXTPTR (RK3576 next-pointer experiment). Emit the RK3588-style trailer
+    * — two PC-register slots, PC next-data-ADDRESS (0x10) + next-data-AMOUNT — right
+    * before the op_en, so the whole-graph packer can chain each task to the next by
+    * patching them (rkt_pack_graph_regcmd). Tests whether the RK3576 PC follows
+    * next-pointers (RK3588's mechanism) rather than only task_number auto-striding,
+    * which walls (task_number>=2: only the cold-start task commits). Placeholders
+    * (0) here; the packer fills next-addr/amount. Off by default (path unchanged).
+    */
+   if (getenv("ROCKET_NEXTPTR")) {
+      EMIT(REG_PC_BASE_ADDRESS, 0);
+      EMIT(REG_PC_REGISTER_AMOUNTS, 0);
+   }
 
    /*
     * Engage the units. The broadcast op_en (0x81/0x08/0x1d) writes the PC's OWN
