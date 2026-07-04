@@ -169,6 +169,18 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
          }
       }
 
+      /*
+       * ROCKET_DW_WTEST: overwrite the ENTIRE depthwise weight buffer (weight +
+       * pad lanes) with 0x7f. The dw regcmd is byte-identical to the vendor and
+       * the real weights are staged (nonzero, distinct~76) yet the CMAC outputs
+       * EXACT zero -> it reads zero from CBUF. If 0x7f everywhere still yields a
+       * zero output, the CMAC reads NOTHING from this buffer (CBUF-staging/dw-mode
+       * gate); if the output goes nonzero, the CMAC DOES read it, so the real-
+       * weight zero is the LAYOUT (real weights land in lanes the CMAC ignores).
+       */
+      if (getenv("ROCKET_DW_WTEST"))
+         memset(weights_out, 0x7f, weights_size);
+
       if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
          static int task = 0;
          rkt_dump_buffer(weights_out, "weights", 0, task++, 0, weights_size);
@@ -496,6 +508,21 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
             int32_t bterm = getenv("ROCKET_BIAS_NOSW") ? biases_in[oc]
                                                        : (biases_in[oc] - inzp_corr);
             *A = a_scale * bterm;
+            /*
+             * ROCKET_DW_ATEST: for depthwise ONLY, force A (the BS ALU add operand,
+             * added to the MAC before requant) to a huge constant. output = requant(MAC
+             * + A). If dw1 output goes NONZERO -> the DPU/requant/output path is alive and
+             * A flows through -> the dw zero is the MAC (CMAC operands not read from CBUF).
+             * If output stays 0x00 even with huge A -> the dw DPU/output path itself is dead.
+             */
+            if (getenv("ROCKET_DW_ATEST") && rkt_is_depthwise(poperation)) {
+               /* MODERATE A: big enough that requant(0+A) clearly saturates the
+                * output (~255) but small enough to NOT overflow (A*cvt_scale). For
+                * dw1 (cvt_scale~0x4ace shift 0x10): A=0x2000 -> ~255. (0x40000000
+                * was too large -> ambiguous wrap.) ROCKET_DW_ATEST=<hex> overrides. */
+               uint32_t av = (uint32_t)strtoul(getenv("ROCKET_DW_ATEST"), NULL, 0);
+               *A = (av > 1) ? (int32_t)av : 0x2000;
+            }
             *B = (int16_t)(0x80 - (int)wt_zp);
             /*
              * C is a Q14 per-channel scale ratio (=0x4000 for the max-scale channel).

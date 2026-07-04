@@ -123,6 +123,18 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
    if (total_tasks == 0)
       return;
 
+   /*
+    * ROCKET_DUP_TASK=N: replicate the WHOLE packed task region N times, so a
+    * single PROVEN op (conv2d-cal, byte-exact per-op) becomes N REAL identical
+    * tasks in ONE whole-graph job. Tests "does the PC run >1 REAL valid task"
+    * in the proven uint8/zp=128 regime -- WITHOUT the force=2 phantom garbage-
+    * task confound and WITHOUT a new (int8-activation) model. Default 1 = off.
+    */
+   unsigned dup = getenv("ROCKET_DUP_TASK")
+                     ? (unsigned)strtoul(getenv("ROCKET_DUP_TASK"), NULL, 0) : 1;
+   if (dup < 1)
+      dup = 1;
+
    /* Uniform stride (u64) = (pc_data_amount + 1) * scale, matching the kernel's
     * PC_DATA_AMOUNT = (amount + EXTRA(4) + scale(2) - 1)/scale - 1 from the max. */
    unsigned stride_amount = ((max_amount + 4 + 2 - 1) / 2) * 2;
@@ -130,14 +142,14 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
 
    subgraph->graph_regcmd =
       pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT,
-                         stride_bytes * total_tasks);
-   subgraph->graph_task_count = total_tasks;
+                         stride_bytes * total_tasks * dup);
+   subgraph->graph_task_count = total_tasks * dup;
    subgraph->graph_stride_amount = stride_amount;
 
    struct pipe_transfer *wtransfer = NULL;
    uint8_t *dst = pipe_buffer_map(pcontext, subgraph->graph_regcmd,
                                   PIPE_MAP_WRITE, &wtransfer);
-   memset(dst, 0, stride_bytes * total_tasks);
+   memset(dst, 0, stride_bytes * total_tasks * dup);
 
    uint64_t graph_addr = rkt_resource(subgraph->graph_regcmd)->phys_addr;
    unsigned g = 0;
@@ -223,6 +235,13 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
 
       pipe_buffer_unmap(pcontext, rtransfer);
    }
+
+   /* ROCKET_DUP_TASK: replicate the packed total_tasks-block region dup-1 more
+    * times so the job has total_tasks*dup REAL contiguous tasks at the uniform
+    * stride (the PC strides through them; no phantom/garbage slot). */
+   for (unsigned d = 1; d < dup; d++)
+      memcpy(dst + (size_t)d * total_tasks * stride_bytes, dst,
+             (size_t)total_tasks * stride_bytes);
 
    pipe_buffer_unmap(pcontext, wtransfer);
 }
@@ -797,6 +816,24 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
          }
       }
 
+      /*
+       * ROCKET_DUP_TASK: the packer replicated the region to graph_task_count
+       * blocks, but only task_count real split_tasks were iterated above. Fill
+       * the duplicate entries by striding from task[0] at the uniform pitch
+       * (the packer wrote a real copy of the regcmd at each), so the PC sees
+       * graph_task_count REAL contiguous tasks.
+       */
+      if (task_count > 0) {
+         unsigned stride_b = subgraph->graph_stride_amount * sizeof(uint64_t);
+         uint64_t base = tasks[0].regcmd;
+         uint32_t cnt0 = tasks[0].regcmd_count;
+         while (task_count < subgraph->graph_task_count) {
+            tasks[task_count].regcmd = base + (uint64_t)task_count * stride_b;
+            tasks[task_count].regcmd_count = cnt0;
+            task_count++;
+         }
+      }
+
       struct drm_rocket_job job = {0};
       job.task_struct_size = sizeof(struct drm_rocket_task);
       job.in_bo_handles = (uint64_t)(uintptr_t)in_bo_handles;
@@ -822,7 +859,7 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
       out_bo_handles[0] =
          rkt_get_tensor(subgraph, operation->output_index)->handle;
 
-      if (operation->reuse_weights_cbuf) {
+      if (operation->reuse_weights_cbuf && getenv("ROCKET_TILE_JOBS") == NULL) {
          /* Submit all tasks to the same core, so weights can be reused */
          unsigned num_tasks =
             util_dynarray_num_elements(&operation->tasks, struct split_task);
@@ -849,16 +886,29 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
             ktask->regcmd = task->regcfg_addr;
             ktask->regcmd_count = task->regcfg_amount;
 
+            /* Each spread job needs its OWN copy of the BO-handle arrays: the
+             * cleanup loop frees per-job, so sharing the op-level arrays across
+             * N tile jobs would free them N times (double-free / heap corruption).
+             * Harmless when only one op-task spreads, but Path B (ROCKET_TILE_JOBS)
+             * routes multi-tile reuse ops here, triggering it. */
+            uint32_t *in_copy = malloc(num_inputs * sizeof(uint32_t));
+            memcpy(in_copy, in_bo_handles, num_inputs * sizeof(uint32_t));
+            uint32_t *out_copy = malloc(sizeof(uint32_t));
+            *out_copy = out_bo_handles[0];
+
             struct drm_rocket_job job = {0};
             job.task_struct_size = sizeof(struct drm_rocket_task);
-            job.in_bo_handles = (uint64_t)(uintptr_t)in_bo_handles;
+            job.in_bo_handles = (uint64_t)(uintptr_t)in_copy;
             job.in_bo_handle_count = num_inputs;
-            job.out_bo_handles = (uint64_t)(uintptr_t)out_bo_handles;
+            job.out_bo_handles = (uint64_t)(uintptr_t)out_copy;
             job.out_bo_handle_count = 1;
             job.tasks = (uint64_t)ktask;
             job.task_count = 1;
             util_dynarray_append(&jobs, struct drm_rocket_job, job);
          }
+         /* The op-level arrays are unused now (each job copied them). */
+         free(in_bo_handles);
+         free(out_bo_handles);
       }
    }
 

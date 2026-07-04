@@ -319,7 +319,18 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    /* k_word tracks the kernel extent: per-byte = (k-1) (k=3 -> 0x0202, k=5 ->
     * 0x0404). Was hard-coded to the k=3 value, which mis-fetched weights for k=5. */
    unsigned k_word = (k >= 3) ? (((k - 1) << 8) | (k - 1)) : 0;
-   uint32_t reuse = (wnum > 0) ? task->cbuf_reuse_row * surf : 0;  /* DATA_REUSE base */
+   /* ROCKET_TILE_JOBS (Path B): each row-tile runs as its OWN task_count=1 job.
+    * The original assumption was "spread => fresh CBUF => zero the reuse/cbuf-row
+    * offsets"; but the vendor-byte SPREAD replay (2026-07-03) PROVED the vendor's
+    * per-tile dw regcmd (cbuf_reuse_row/cbuf_input_row_start NONZERO, cumulative)
+    * computes when spread => the CBUF PERSISTS across back-to-back spread jobs, so
+    * the cumulative offsets are still valid and zeroing them made the CNA read the
+    * wrong CBUF window (dt_rd=0 -> zero output). ROCKET_TILE_CBUF re-enables the
+    * cumulative offsets under tile_jobs (the fix); leave it unset for the old
+    * offset=0 baseline (A/B in one image). */
+   bool tile_jobs = getenv("ROCKET_TILE_JOBS") != NULL;
+   bool tile_cbuf = getenv("ROCKET_TILE_CBUF") != NULL;
+   uint32_t reuse = (wnum > 0 && (!tile_jobs || tile_cbuf)) ? task->cbuf_reuse_row * surf : 0;  /* DATA_REUSE base */
 
    /*
     * DPU/CORE output-height field: non-windowed layers pack two output rows per
@@ -381,7 +392,12 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * each task) -> on the multi-task graph they desync and the geometry lands in a group
     * the executer never reads -> tasks after the first run on h=0/w=0 (zero output). The
     * vendor pins group 0 every task. ROCKET_SPTR overrides (0x00 = no PP, group 0 fixed). */
-   uint32_t sptr = rkt_env_u32("ROCKET_SPTR", 0x0000000e);
+   /* Path B: single-task tiles have no next task to ping-pong to; depthwise
+    * single-task otherwise splits (CNA producer -> group1, consumers stay
+    * group0 -> read empty -> zero). Pin all 4 units PP_MODE OFF (0x06) so
+    * producer+consumers stay on group0 together. */
+   uint32_t sptr = tile_jobs ? rkt_env_u32("ROCKET_TILE_SPTR", 0x00000004u)
+                             : rkt_env_u32("ROCKET_SPTR", 0x0000000e);
    R_CNA(0x1004, sptr);
    R_CORE(0x3004, sptr);
    R_CNA(0x1038, 0x00000007);
@@ -389,7 +405,13 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x5004, sptr);
 
    /* CNA (verified geometry/channel formulas; CVT = bypass; quant via DPU). */
-   R_CNA(0x100c, dw ? 0x1 : 0x0);
+   /* ROCKET_DW_STDMODE: DIAGNOSTIC -- force the depthwise op to CNA standard mode
+    * (0x100c=0) instead of dw-mode (1). The dw is fully configured + engaged +
+    * reads input yet the CMAC does NO MACs (exact-zero output). If forcing standard
+    * mode makes the CMAC produce a (wrong) NONZERO output, the dw-mode bit itself is
+    * what suppresses the MACs single-task -> the fix is to avoid dw-mode (decompose
+    * into per-channel standard convs). If still zero, the suppression is deeper. */
+   R_CNA(0x100c, (dw && !getenv("ROCKET_DW_STDMODE")) ? 0x1 : 0x0);
    R_CNA(0x1010, 0x00000fff);
    R_CNA(0x1014, (s << 3) | s);
    /* stride-2 wants 0x...0404 (both the conv0 capture and this k=5 s=2 conv);
@@ -406,7 +428,23 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x103c, (surf << 16) | reuse);
    /* CBUF_CON0: stride-2 captures (conv0 and this conv) use 0x10000000, not the
     * generic-path 0x14000000 (the 0x04000000 bit is a stride-1 artifact). */
-   R_CNA(0x1040, (s == 2 ? 0x10000000 : 0x14000000) | (wnum > 0 ? task->cbuf_input_row_start * surf : 0));
+   /* ROCKET_FC_BANK (Fork C, 2026-07-03): CBUF_CON0 FC_DATA_BANK (bits 8-10) is the
+    * data-bank offset. It is 0 (vendor-matched) so a chained layer's data lands in
+    * the SAME CBUF bank the previous layer left occupied -> the CNA sees its input
+    * window "already staged" and skips the DMA (dt_rd=0 -> zero). This path is the
+    * dw/pw (chained) layers only; conv0 uses fill_regcmd_firstconv. Giving them a
+    * DIFFERENT (empty) bank should force a fresh DMA from 0x1088 (which already
+    * points at the previous layer's DRAM output). Test: does dt_rd go 0 -> >0? */
+   /* ROCKET_WT_BANK (Fork A weight-fetch, 2026-07-04): give the POINTWISE (standard-
+    * mode, !dw) chained layers a CBUF WEIGHT_BANK different from the depthwise before
+    * them. The pw weight config is byte-identical to the vendor yet the pw weight DMA
+    * never fires (wt_rd=0) while the dw's small weights do -- an execution-state skip
+    * ("weights already staged"). A fresh (empty) weight bank should force the pw layer
+    * to DMA its weights. dw keeps bank 0 (it fetches fine). Test: pw wt_rd 0 -> >0? */
+   R_CNA(0x1040, (s == 2 ? 0x10000000 : 0x14000000)
+                 | ((wnum > 0 && (!tile_jobs || tile_cbuf)) ? task->cbuf_input_row_start * surf : 0)
+                 | ((rkt_env_u32("ROCKET_FC_BANK", 0) & 0x7) << 8)
+                 | CNA_CBUF_CON0_WEIGHT_BANK(dw ? 0 : rkt_env_u32("ROCKET_WT_BANK", 0)));
    R_CNA(0x1044, (inw << 16) | surf);
    R_CNA(0x1048, 0x0000000b);
    R_CNA(0x104c, 0x00010001);   /* CVT bypass (requant is in DPU OUT_CVT) */
@@ -424,9 +462,16 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x107c, ic - 1);
    /* stride-2: depthwise (conv0) uses 0x00000101; a normal conv needs the
     * 0x0202 SURF_STRIDE high field (vendor capture of this k=5 s=2 conv). */
+   /* The non-capped (ROCKET_NO_DW_TILE) single-task dw value 0x01010101 is a
+    * mesa invention the vendor NEVER emits -- its tiled dw alternates
+    * 0x01000101 (tile0) / 0x01010100 (tile>0).  ROCKET_DW_SURF0 forces the
+    * single-task dw to the vendor tile-0 value 0x01000101 to test whether the
+    * byte-2 flag gates the depthwise compute (clean: single-task, no multi-
+    * task PC confound). */
    R_CNA(0x1080, s == 2 ? (dw ? 0x101 : 0x02020101)
                         : (dw ? (capped ? (wnum > 0 ? 0x01010100 : 0x01000101)
-                                        : 0x01010101)
+                                        : (getenv("ROCKET_DW_SURF0")
+                                               ? 0x01000101 : 0x01010101))
                               : 0));
    /*
     * CNA pad value = input_zero_point - 0x80 (the value the CMAC sees for padded taps,
@@ -610,10 +655,23 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    } else {
       uint32_t uo = getenv("ROCKET_UNIT_OPEN")
                        ? (uint32_t)strtoul(getenv("ROCKET_UNIT_OPEN"), NULL, 0) : 0x1d;
-      emit_raw(regs, 0x201, 0x1008, uo);   /* CNA  OP_EN */
-      emit_raw(regs, 0x801, 0x3008, uo);   /* CORE OP_EN */
-      emit_raw(regs, 0x1001, 0x4008, uo);  /* DPU  OP_EN */
-      emit_raw(regs, 0x2001, 0x5008, uo);  /* RDMA OP_EN */
+      if (getenv("ROCKET_REV_OPEN")) {
+         /* NVDLA programming guide: op_enable MUST be issued in REVERSE (data-flow)
+          * order -- downstream units enabled first so the pipeline is ready before
+          * the input DMA starts feeding (CONV_ACC->..->CONV_DMA). mesa emitted the
+          * forward order (CNA input first), which leaves the multi-task executers
+          * enabled-but-never-running (exec_ever=0x0). Reverse: DPU/RDMA (output) ->
+          * CORE (MAC) -> CNA (input) last. */
+         emit_raw(regs, 0x1001, 0x4008, uo);  /* DPU  OP_EN (output, first) */
+         emit_raw(regs, 0x2001, 0x5008, uo);  /* RDMA OP_EN */
+         emit_raw(regs, 0x801, 0x3008, uo);   /* CORE OP_EN (MAC) */
+         emit_raw(regs, 0x201, 0x1008, uo);   /* CNA  OP_EN (input, LAST) */
+      } else {
+         emit_raw(regs, 0x201, 0x1008, uo);   /* CNA  OP_EN */
+         emit_raw(regs, 0x801, 0x3008, uo);   /* CORE OP_EN */
+         emit_raw(regs, 0x1001, 0x4008, uo);  /* DPU  OP_EN */
+         emit_raw(regs, 0x2001, 0x5008, uo);  /* RDMA OP_EN */
+      }
    }
 
 #undef R_CNA
@@ -647,7 +705,8 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
     */
    uint32_t con0 = CNA_CBUF_CON0_WEIGHT_BANK(task->weights_banks) |
                    CNA_CBUF_CON0_DATA_BANK(task->input_banks);
-   if (task_num > 0 && operation->reuse_weights_cbuf)
+   if (task_num > 0 && operation->reuse_weights_cbuf &&
+       getenv("ROCKET_TILE_JOBS") == NULL)  /* Path B: each tile stages own weights */
       con0 |= CNA_CBUF_CON0_WEIGHT_REUSE(1);
 
    EMIT(REG_CNA_CBUF_CON0, con0);
