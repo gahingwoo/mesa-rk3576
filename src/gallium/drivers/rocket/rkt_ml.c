@@ -195,21 +195,38 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
          uint32_t next_amt =
             (g + 1 < total_tasks) ? ((max_amount + 4 + 2 - 1) / 2 - 1) : 0;
          for (unsigned e = 0; e < task->regcfg_amount; e++) {
-            if (((task_dst[e] >> 48) & 0xffff) == 0x81 &&
-                (task_dst[e] & 0xffff) == 0x08) {
-               if (do_strip) {
-                  task_dst[e] = 0; /* NOP: tgt=0 reg=0 val=0 */
-               } else if (e + 3 < stride_amount) {
-                  task_dst[e + 0] = ((uint64_t)0x0101 << 48) |
-                                    ((uint64_t)next_addr << 16) | 0x0010;
-                  task_dst[e + 1] = ((uint64_t)0x0101 << 48) |
-                                    ((uint64_t)next_amt << 16) | 0x0014;
-                  task_dst[e + 2] = ((uint64_t)0x0041 << 48);
-                  task_dst[e + 3] = ((uint64_t)0x0081 << 48) |
-                                    ((uint64_t)0x1d << 16) | 0x0008;
-               }
-               break;
+            uint16_t etgt = (uint16_t)((task_dst[e] >> 48) & 0xffff);
+            uint16_t ereg = (uint16_t)(task_dst[e] & 0xffff);
+            /*
+             * Config end = the FIRST in-stream OP_EN the fill appended. conv0's
+             * firstconv fill emits the BROADCAST (tgt 0x81 reg 0x08); the dw/pw
+             * NORMAL fill emits FOUR PER-UNIT OP_ENs (reg 0x1008/0x3008/0x4008/
+             * 0x5008) by default. Match EITHER, so every task gets the trailer.
+             * (Keying only on the broadcast gave a next-pointer to conv0 alone --
+             * the sole firstconv task -- so the chain broke after one hop: board
+             * trlchk showed task0 match=YES but task1+ NO-PC10.) The trailer
+             * overwrites the OP_EN entries in place: for per-unit the 4 slots
+             * become [0x10][0x14][SYNC][broadcast]; for the broadcast, 1 slot + 3
+             * zero-pad.
+             */
+            bool is_open = (etgt == 0x81 && ereg == 0x08) ||
+                           ereg == 0x1008 || ereg == 0x3008 ||
+                           ereg == 0x4008 || ereg == 0x5008;
+            if (!is_open)
+               continue;
+            if (do_strip) {
+               for (unsigned k = 0; k < 4 && (e + k) < stride_amount; k++)
+                  task_dst[e + k] = 0; /* NOP */
+            } else if (e + 3 < stride_amount) {
+               task_dst[e + 0] = ((uint64_t)0x0101 << 48) |
+                                 ((uint64_t)next_addr << 16) | 0x0010;
+               task_dst[e + 1] = ((uint64_t)0x0101 << 48) |
+                                 ((uint64_t)next_amt << 16) | 0x0014;
+               task_dst[e + 2] = ((uint64_t)0x0041 << 48);
+               task_dst[e + 3] = ((uint64_t)0x0081 << 48) |
+                                 ((uint64_t)0x1d << 16) | 0x0008;
             }
+            break;
          }
 
          task->regcfg_addr = graph_addr + g * stride_bytes;
