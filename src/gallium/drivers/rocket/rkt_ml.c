@@ -167,84 +167,48 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
                 task->regcfg_amount * sizeof(uint64_t));
 
          /*
-          * Replace the per-task in-stream broadcast OP_EN (target 0x81, reg
-          * 0x08, value 0x1d) with FOUR per-unit OP_EN writes. The broadcast
-          * engages the units but it writes reg 0x08, and the PC's own reg 0x08
-          * is PC_OPERATION_ENABLE -> it RESTARTS the PC each task and stalls the
-          * task iteration (PC_TASK_STATUS stuck). Each unit has its own OP_EN at
-          * domain+0x08 (CNA 0x1008, CORE 0x3008, DPU 0x4008, RDMA 0x5008), so
-          * writing those engages the units WITHOUT touching the PC -> the PC can
-          * iterate task_number tasks. The 4 writes go into the broadcast slot +
-          * the next 3 (padding within the stride; the broadcast is the task's
-          * last real entry, the rest of the stride is zero-pad NOPs).
+          * Phase B (2026-07-05, runtime-CONFIRMED): emit the vendor's per-task
+          * self-iteration TRAILER in place of the single broadcast OP_EN the fill
+          * appended. A runtime dump of the vendor's task_number=8 submit buffer
+          * (rknpu.trailer_dump) matched the .rknn exactly -- each task ends with
+          *   [PC 0x10 = ABSOLUTE next task's packed addr]  (tgt 0x0101 reg 0x0010)
+          *   [PC 0x14 = next task's fetch amount]          (tgt 0x0101 reg 0x0014)
+          *   [SYNC 0x41]                                   (tgt 0x0041)
+          *   [BROADCAST OP_EN 0x1d]                        (tgt 0x0081 reg 0x0008)
+          * and the PC self-iterates: the next-pointer repoints the PC's own fetch,
+          * then the broadcast re-fires it INTO the next task. ORDER IS LOAD-BEARING
+          * -- the next-pointer must precede the broadcast, else the broadcast re-
+          * fires with reg 0x10 still on the current task (the old "broadcast
+          * restarts the PC" confound). The fill appends the broadcast right after
+          * the config, so its slot marks the config end; overwrite it + the next 3
+          * zero-pad slots with the trailer. Last task: next-ptr/amount = 0 to
+          * terminate. ROCKET_STRIP_OPEN keeps the old "no in-stream OP_EN" escape
+          * hatch. Kernel is unchanged: it still submits task_number=N as a stop-
+          * count and the PC walks the trailer chain.
           */
          uint64_t *task_dst = (uint64_t *)(dst + g * stride_bytes);
-         static const struct { uint16_t tgt, reg; } unit_open[4] = {
-            { 0x201, 0x1008 }, { 0x801, 0x3008 },
-            { 0x1001, 0x4008 }, { 0x2001, 0x5008 },
-         };
-         /*
-          * ROCKET_STRIP_OPEN: FULLY strip the in-stream OP_EN (zero the broadcast
-          * slot to a NOP,RATHER than replace it with the 4 per-unit OP_EN writes).
-          * This reproduces the EXACT vendor regcmd (pure config, no in-stream OP_EN)
-          * so the units must engage from the kernel's single PC_OP_EN=0x1 pulse +
-          * S_POINTER arming alone -- the vendor's proven path (post-op1 fingerprint:
-          * every unit S_POINTER -> 0001000f with unit OP_EN 0x_008 staying 0). If
-          * bit16 engages with this, the per-unit-OP_EN workaround is unnecessary and
-          * the PC iterates; if not, engage needs HW state no register carries.
-          */
          bool do_strip = getenv("ROCKET_STRIP_OPEN") != NULL;
-         /*
-          * ROCKET_UNIT_OPEN: the VALUE written to each unit's OP_EN (default 0x1).
-          * STRIP proved bit16 engages from the pulse but the units never COMPLETE
-          * (PC stuck OP_EN=1, 0/29 tasks, conv0 unwritten) -- so the in-stream OP_EN
-          * drives completion, not just engage. The per-op broadcast that DOES
-          * complete writes 0x1d (the RKNPU enable_mask), while the per-unit path used
-          * only 0x1 (reaches 1/29 then stalls). Try 0x1d per-unit to give the units
-          * the full enable the broadcast gives them, without touching the PC's 0x08.
-          */
-         const char *uo = getenv("ROCKET_UNIT_OPEN");
-         uint32_t unit_open_val = uo ? (uint32_t)strtoul(uo, NULL, 0) : 0x1u;
+         uint32_t next_addr =
+            (g + 1 < total_tasks)
+               ? (uint32_t)(graph_addr + (uint64_t)(g + 1) * stride_bytes)
+               : 0;
+         uint32_t next_amt =
+            (g + 1 < total_tasks) ? ((max_amount + 4 + 2 - 1) / 2 - 1) : 0;
          for (unsigned e = 0; e < task->regcfg_amount; e++) {
             if (((task_dst[e] >> 48) & 0xffff) == 0x81 &&
                 (task_dst[e] & 0xffff) == 0x08) {
                if (do_strip) {
                   task_dst[e] = 0; /* NOP: tgt=0 reg=0 val=0 */
-               } else {
-                  for (int k = 0; k < 4 && (e + k) < stride_amount; k++)
-                     task_dst[e + k] = ((uint64_t)unit_open[k].tgt << 48) |
-                                       ((uint64_t)unit_open_val << 16) |
-                                       (uint64_t)unit_open[k].reg;
+               } else if (e + 3 < stride_amount) {
+                  task_dst[e + 0] = ((uint64_t)0x0101 << 48) |
+                                    ((uint64_t)next_addr << 16) | 0x0010;
+                  task_dst[e + 1] = ((uint64_t)0x0101 << 48) |
+                                    ((uint64_t)next_amt << 16) | 0x0014;
+                  task_dst[e + 2] = ((uint64_t)0x0041 << 48);
+                  task_dst[e + 3] = ((uint64_t)0x0081 << 48) |
+                                    ((uint64_t)0x1d << 16) | 0x0008;
                }
                break;
-            }
-         }
-
-         /*
-          * ROCKET_NEXTPTR (RK3576 next-pointer experiment): chain this task to the
-          * next through the trailer the fill emitted — PC BASE_ADDRESS (reg 0x10) =
-          * the next task's packed address, PC REGISTER_AMOUNTS (reg 0x14) = the
-          * next task's fetch amount. If the RK3576 PC follows next-pointers (like
-          * RK3588), one OP_EN walks the whole packed graph, each task run in the
-          * committing mode instead of the task_number>=2 iteration that walls. No
-          * unit register uses reg 0x10/0x14, so the scan is unambiguous. Uniform
-          * stride: next addr = graph_addr + (g+1)*stride_bytes; amount = the same
-          * PC_DATA_AMOUNT the kernel derives from max_amount. Last task: leave 0.
-          */
-         if (getenv("ROCKET_NEXTPTR")) {
-            uint64_t *td = (uint64_t *)(dst + (size_t)g * stride_bytes);
-            uint32_t next_addr =
-               (g + 1 < total_tasks)
-                  ? (uint32_t)(graph_addr + (uint64_t)(g + 1) * stride_bytes)
-                  : 0;
-            uint32_t next_amt =
-               (g + 1 < total_tasks) ? ((max_amount + 4 + 2 - 1) / 2 - 1) : 0;
-            for (unsigned e = 0; e < max_amount; e++) {
-               uint16_t r = (uint16_t)(td[e] & 0xffff);
-               if (r == 0x10) /* PC BASE_ADDRESS: next-data-address */
-                  td[e] |= (uint64_t)next_addr << 16;
-               else if (r == 0x14) /* PC REGISTER_AMOUNTS: next-data-amount */
-                  td[e] |= (uint64_t)next_amt << 16;
             }
          }
 
