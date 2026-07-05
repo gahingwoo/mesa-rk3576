@@ -229,6 +229,34 @@ rkt_pack_graph_regcmd(struct rkt_ml_subgraph *subgraph)
             break;
          }
 
+         /*
+          * ROCKET_CSC_REARM (measure-first, per-task CSC re-arm test). The cold-
+          * start pp_state_init issues S_POINTER POINTER_PP_CLEAR (0x1e) ONCE; the
+          * self-iterating whole-graph walk never re-arms the CSC/ping-pong per
+          * task (S_POINTER stays 0x0e). HYPOTHESIS (flagged, unproven -- RK3576
+          * compute regs undocumented, and the vendor does NOT itself emit PP_CLEAR
+          * per task, so this is a guess not a copy): set POINTER_PP_CLEAR (bit4,
+          * 0x0e -> 0x1e) in the CNA 0x1004 / CORE 0x3004 config entries of every
+          * CHAINED task (g>0), leaving task 0's cold-start unchanged, so the CSC
+          * weight-loader/consumer state re-arms per task. Oracle = the per-task
+          * output distinct (core wt_rd=0 is NORMAL, not an oracle). Default off.
+          */
+         if (getenv("ROCKET_CSC_REARM") && g > 0) {
+            for (unsigned e = 0; e < task->regcfg_amount; e++) {
+               uint16_t etgt = (uint16_t)((task_dst[e] >> 48) & 0xffff);
+               uint16_t ereg = (uint16_t)(task_dst[e] & 0xffff);
+
+               if ((etgt == 0x201 && ereg == 0x1004) ||
+                   (etgt == 0x801 && ereg == 0x3004)) {
+                  uint32_t v = (uint32_t)((task_dst[e] >> 16) & 0xffffffff);
+
+                  v |= 0x10; /* POINTER_PP_CLEAR: 0x0e -> 0x1e */
+                  task_dst[e] = ((uint64_t)etgt << 48) |
+                                ((uint64_t)v << 16) | ereg;
+               }
+            }
+         }
+
          task->regcfg_addr = graph_addr + g * stride_bytes;
          /*
           * Report the (uniform) REAL amount, not the padded stride: the kernel
