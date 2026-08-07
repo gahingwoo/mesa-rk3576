@@ -529,6 +529,18 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
              * A flows through -> the dw zero is the MAC (CMAC operands not read from CBUF).
              * If output stays 0x00 even with huge A -> the dw DPU/output path itself is dead.
              */
+            /*
+             * ROCKET_ATEST: the same probe, for any op rather than depthwise only.
+             * A 1x1 conv writes a full surface of exactly out_offset, meaning
+             * MAC + A came out as 0, and its output is unmoved by the weights, by
+             * the input, and by dropping -128*sum(w) from A. If forcing A to a
+             * value that must saturate the requant still leaves the output at
+             * out_offset, the DPU is not reading the coefficient buffer either
+             * and the dead stage is upstream of everything. If the output does
+             * move, the DPU reads A fine and only the CNA to CMAC path is dead.
+             */
+            if (getenv("ROCKET_ATEST"))
+               *A = (int32_t)strtoul(getenv("ROCKET_ATEST"), NULL, 0);
             if (getenv("ROCKET_DW_ATEST") && rkt_is_depthwise(poperation)) {
                /* MODERATE A: big enough that requant(0+A) clearly saturates the
                 * output (~255) but small enough to NOT overflow (A*cvt_scale). For
