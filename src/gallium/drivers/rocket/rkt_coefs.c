@@ -590,7 +590,26 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                uint32_t av = (uint32_t)strtoul(getenv("ROCKET_DW_ATEST"), NULL, 0);
                *A = (av > 1) ? (int32_t)av : 0x2000;
             }
-            *B = (int16_t)(0x80 - (int)wt_zp);
+            /*
+             * ROCKET_B_VALUE: force the wt_zp correction operand. The hardware
+             * MAC computes sum((in - 0x80) * (w - 0x80)) while the true conv is
+             * sum((in - in_zp) * (w - wt_zp)), and B carries the difference,
+             * which is proportional to the input sum over the kernel window and
+             * therefore to the TAP COUNT: 400 taps at 5x5, 144 at 3x3, 16 at
+             * 1x1.
+             *
+             * That matters because a constant input at exactly in_zp makes
+             * (in - 0x80) zero, so the MAC is zero by construction and the
+             * output has to be requant(bias), identical for every kernel size,
+             * since cropping conv2d-cal's kernel leaves its bias and its
+             * requant untouched. On hardware it is not identical: the baseline
+             * comes back with 12 distinct values at 5x5, 45 at 1x1, and a flat
+             * zero point at 3x3. Something k-dependent is being added to a MAC
+             * that should be zero, and B is the only k-dependent term.
+             */
+            *B = getenv("ROCKET_B_VALUE")
+                    ? (int16_t)strtol(getenv("ROCKET_B_VALUE"), NULL, 0)
+                    : (int16_t)(0x80 - (int)wt_zp);
             /*
              * C is a Q14 per-channel scale ratio (=0x4000 for the max-scale channel).
              * If the HW does NOT apply a built-in >>14 after the BS C-multiply, this
