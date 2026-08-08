@@ -347,6 +347,22 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
       }
    }
 
+   /*
+    * ROCKET_WTEST: overwrite the whole generic weight buffer with one value.
+    * The pointwise path has had this since round 8; the generic path needs it
+    * now because a 3x3 conv cropped from the model that computes returns
+    * out_zp plus 0 to 2, which is what requant(bias) with a MAC of exactly zero
+    * would give, and its regcmd and weight layout are both verified against the
+    * vendor. If the output does not move when every weight becomes 0x7f, the
+    * CMAC is not reading this buffer for k=3 either.
+    *
+    * ⚠ The control is the SAME knob on conv2d-cal, which computes correctly, so
+    * forcing its weights MUST wreck it. A knob that changes nothing anywhere
+    * proves nothing, which has cost this project two rounds already.
+    */
+   if (getenv("ROCKET_WTEST"))
+      memset(weights_out, 0x7f, weights_size);
+
    if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
       static int task = 0;
       rkt_dump_buffer(weights_out, "weights", 0, task++, 0, weights_size);
