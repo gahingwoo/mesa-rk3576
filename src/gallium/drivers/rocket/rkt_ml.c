@@ -400,6 +400,21 @@ lower_convolution(struct rkt_ml_subgraph *subgraph,
 
    operation->weights_width = poperation->conv.weight_tensor->dims[1];
    operation->weights_height = poperation->conv.weight_tensor->dims[2];
+   /*
+    * ROCKET_PW_AS_3X3: rkt_fill_weights synthesises a 3x3 kernel for a 1x1
+    * conv, with the outer ring at the weight zero point so it contributes
+    * nothing to the MAC. Widen the geometry here too so every derived value
+    * follows: the weight DMA counts, the CBUF weight bytes per kernel, the
+    * kernel word in 0x1024, and the SAME padding, which becomes 1 on each side
+    * and cancels against the ring.
+    */
+   if (getenv("ROCKET_PW_AS_3X3") && !operation->depthwise &&
+       operation->input_channels > 4 &&
+       operation->weights_width == 1 && operation->weights_height == 1) {
+      operation->weights_width = 3;
+      operation->weights_height = 3;
+      operation->padding_same = true;
+   }
    operation->weights_zero_point = poperation->conv.weight_tensor->zero_point;
    /*
     * MobileNet conv/depthwise weights are PER-AXIS quantized: the real scales
