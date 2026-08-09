@@ -489,6 +489,26 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
       /* The vendor float surface is ~5192 floats regardless of conv size, so for
        * small (e.g. 1x1) convs wt_elems alone under-allocates and the SDP reads
        * past the BO -> stall. Floor the float region generously. */
+      /*
+       * ROCKET_FS_ELEMS: override the float region's element count.
+       *
+       * This is the one thing left in the coefficient buffer that depends on the
+       * kernel size, and the kernel size is the dividing line: 5x5 computes and
+       * 3x3 and 1x1 do not, on the same model with only the kernel cropped. The
+       * buffer comes out 206080, 75008 and 34048 bytes for k=5, 3 and 1, because
+       * wt_elems is ic*oc*k*k. Everything else about those three models is
+       * verified identical or verified correct against the vendor: the regcmd,
+       * the weight layout including the 32-channel grouping, the bias tensor,
+       * the requant, A, B and C.
+       *
+       * On a constant input at in_zp the MAC is zero by construction, so all
+       * three must return requant(bias). They do not: k=5 is exactly right, k=3
+       * is clamped to the zero point everywhere, and k=1 goes below it. Forcing
+       * this count equal across the three makes the coefficient buffer identical
+       * and leaves the kernel as the only difference, which is the experiment.
+       */
+      if (getenv("ROCKET_FS_ELEMS"))
+         wt_elems = (unsigned)strtoul(getenv("ROCKET_FS_ELEMS"), NULL, 0);
       unsigned bufsize = groups * 64 + MAX2(wt_elems, 8192) * sizeof(float) + 0x100;
       uint8_t *b8;
 
