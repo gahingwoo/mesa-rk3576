@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
 
@@ -680,7 +681,10 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                if (slot < fcap)
                   fs[slot] = -(float)biases_in[oc] * in_sc * wt;
             }
-         } else if (!getenv("ROCKET_FS_ZERO") && !getenv("ROCKET_FS_FLOATS")) {
+         } else if (!getenv("ROCKET_FS_ZERO") &&
+                    !getenv("ROCKET_FS_FLOATS") &&
+                    !getenv("ROCKET_FS_TABLE_OVER") &&
+                    !getenv("ROCKET_FS_HOLE")) {
             /*
              * One fp16 per OUTPUT CHANNEL, the per-channel weight scale.
              *
@@ -705,6 +709,22 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
              * happened to be nonzero, and zero here scales every channel to
              * nothing.
              *
+             * ⚠ ON THE BOARD (round 28) THIS TABLE ALONE DOES NOT COMPUTE.
+             * conv2d-cal is 2/2 with the old float surface and 0/2 with this,
+             * and so is the relative variant. The zeroed-table control did
+             * fail, so the region IS read; the offline reading of WHICH bytes
+             * mean what is not in question. What round 28 could not tell is
+             * WHY, because it moved two things at once: it put the table at
+             * 0x400 AND left everything after it zero, and round 27 had zeroed
+             * both as well.
+             *
+             * ROCKET_FS_TABLE_OVER splits them. It writes the float surface
+             * exactly as the working configuration does and then overwrites
+             * only the table's own bytes, so the table is the only difference.
+             * Its complement is ROCKET_FS_HOLE, the float surface with just
+             * those bytes zeroed. Together they say whether 0x400..0x400+2*oc
+             * needs mesa's floats or whether the breakage lives after it.
+             *
              * ROCKET_FS_FLOATS restores the old per-weight float surface,
              * ROCKET_FS_REL writes the scale relative to the largest channel
              * the way the A/B/C table's C term is written.
@@ -722,7 +742,8 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
             uint16_t *fs16 = (uint16_t *)(b8 + groups * 64);
             for (unsigned oc = 0; oc < output_channels; oc++)
                fs16[oc] = _mesa_float_to_half((wsc ? wsc[oc] : wt_sc) / norm);
-         } else if (getenv("ROCKET_FS_FLOATS")) {
+         } else if (getenv("ROCKET_FS_FLOATS") ||
+                    getenv("ROCKET_FS_TABLE_OVER") || getenv("ROCKET_FS_HOLE")) {
             const float *wsc = poperation->conv.weight_tensor->scales; /* per-axis */
             float wt_sc = poperation->conv.weight_tensor->scale;
             unsigned iw = poperation->conv.weight_tensor->dims[1];
@@ -799,6 +820,42 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
        */
       if (getenv("ROCKET_FS_MIDZERO") && bufsize > 0x0b90)
          memset(b8 + 0x400, 0, 0x0b90 - 0x400);
+
+      /*
+       * ROCKET_FS_TABLE_OVER / ROCKET_FS_HOLE: separate the two things round 28
+       * changed together.
+       *
+       * Round 27 zeroed 0x400..0x0b90 and conv2d-cal broke. Round 28 wrote the
+       * per-channel fp16 table at 0x400 and left everything after it zero, and
+       * it broke too, while the old float surface computes and the zeroed-table
+       * control fails as it should. Neither round says whether what the model
+       * needs is the table's own bytes or the rest of the surface behind it,
+       * because both rounds moved both.
+       *
+       * TABLE_OVER writes the float surface exactly as the configuration that
+       * computes does, then overwrites only the table's 2*oc bytes, so the
+       * table is the ONLY difference from a passing run. HOLE is its
+       * complement: the same surface with only those bytes zeroed.
+       *
+       *   TABLE_OVER computes  the table is compatible and the earlier
+       *                        breakage was the zeroed remainder
+       *   TABLE_OVER breaks    those bytes must hold mesa's floats, and the
+       *                        offline reading does not carry over to what this
+       *                        driver puts in the rest of the buffer
+       *   HOLE breaks          confirms the slice is load bearing by itself,
+       *                        which is what makes TABLE_OVER readable
+       *   HOLE computes        the slice is NOT load bearing on its own and
+       *                        round 27's failure was entirely the remainder
+       */
+      if (getenv("ROCKET_FS_TABLE_OVER") || getenv("ROCKET_FS_HOLE")) {
+         const float *wsc = poperation->conv.weight_tensor->scales;
+         float wt_sc = poperation->conv.weight_tensor->scale;
+         uint16_t *fs16 = (uint16_t *)(b8 + groups * 64);
+         for (unsigned oc = 0; oc < output_channels; oc++)
+            fs16[oc] = getenv("ROCKET_FS_HOLE")
+                          ? 0
+                          : _mesa_float_to_half(wsc ? wsc[oc] : wt_sc);
+      }
 
       const char *tailf = getenv("ROCKET_FS_TAIL");
       if (tailf && bufsize > 0x0b90) {
