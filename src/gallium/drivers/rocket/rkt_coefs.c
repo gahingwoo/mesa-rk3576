@@ -745,6 +745,19 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
        * are not needed and the buffer is far simpler than assumed. If it breaks,
        * the vendor's structure cannot be grafted on piecemeal.
        */
+      /*
+       * ROCKET_FS_MIDZERO: zero the slice between the A/B/C table and the tail.
+       *
+       * With the tail grafted, everything from 0x0b90 on is byte identical
+       * between models, conv2d-cal is correct and cal_k3 is still flat at the
+       * zero point, so the kernel dependence is not in the tail. What is left
+       * k-dependent in this buffer is 0x400 to 0x0b90, still holding the first
+       * 1936 bytes of the float surface. Zeroing exactly that slice says
+       * whether the buffer carries the dependence at all.
+       */
+      if (getenv("ROCKET_FS_MIDZERO") && bufsize > 0x0b90)
+         memset(b8 + 0x400, 0, 0x0b90 - 0x400);
+
       const char *tailf = getenv("ROCKET_FS_TAIL");
       if (tailf && bufsize > 0x0b90) {
          FILE *f = fopen(tailf, "rb");
