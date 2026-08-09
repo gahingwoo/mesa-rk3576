@@ -857,11 +857,18 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
        */
       const char *f0 = getenv("ROCKET_FS_F0");
 
+      /*
+       * ⚠ The surface starts at groups*64, which is 0x400 only because oc=128
+       * in every model probed so far. With oc=16 it is 0x80, and the knobs
+       * below would have written into the A/B/C table instead of the surface,
+       * making any result on such a model meaningless.
+       */
+      unsigned fs_off = groups * 64;
       const char *keep = getenv("ROCKET_FS_KEEP");
       if (keep && bufsize > 0x0b90) {
          unsigned n = strtoul(keep, NULL, 0);
-         if (n < 0x0b90 - 0x400)
-            memset(b8 + 0x400 + n, 0, (0x0b90 - 0x400) - n);
+         if (fs_off + n < 0x0b90)
+            memset(b8 + fs_off + n, 0, 0x0b90 - fs_off - n);
       }
 
       if (f0) {
@@ -872,7 +879,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
             float v = strtof(f0, NULL);
             memcpy(&w, &v, sizeof(w));
          }
-         memcpy(b8 + 0x400, &w, sizeof(w));
+         memcpy(b8 + fs_off, &w, sizeof(w));
       }
 
       /*
