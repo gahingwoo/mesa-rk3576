@@ -680,7 +680,49 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                if (slot < fcap)
                   fs[slot] = -(float)biases_in[oc] * in_sc * wt;
             }
-         } else if (!getenv("ROCKET_FS_ZERO")) {
+         } else if (!getenv("ROCKET_FS_ZERO") && !getenv("ROCKET_FS_FLOATS")) {
+            /*
+             * One fp16 per OUTPUT CHANNEL, the per-channel weight scale.
+             *
+             * Not a per-weight float surface. Compiling vendor .rknn files on
+             * the host and pulling this region straight out of the container
+             * says so directly:
+             *
+             *  - compiling ONE identical model twice gives a byte identical
+             *    A/B/C table and a byte identical region here, so both are
+             *    reproducible and can be compared across models;
+             *  - dropping a model from 128 to 64 output channels leaves the
+             *    first 64 entries byte identical, so entry i belongs to
+             *    channel i;
+             *  - multiplying channel 7's weights by 2 and channel 11's by 1/2
+             *    moves exactly those two entries, by exactly 2.0 and 0.5, and
+             *    leaves the other 126 alone.
+             *
+             * Read as fp16 the entries are the channel's weight scale. That
+             * also explains why zeroing this region breaks conv2d-cal while
+             * the float surface is otherwise unnecessary: the float32 weights
+             * that used to land here were being read as fp16 pairs and
+             * happened to be nonzero, and zero here scales every channel to
+             * nothing.
+             *
+             * ROCKET_FS_FLOATS restores the old per-weight float surface,
+             * ROCKET_FS_REL writes the scale relative to the largest channel
+             * the way the A/B/C table's C term is written.
+             */
+            const float *wsc = poperation->conv.weight_tensor->scales;
+            float wt_sc = poperation->conv.weight_tensor->scale;
+            float norm = 1.0f;
+            if (getenv("ROCKET_FS_REL")) {
+               norm = wsc ? wsc[0] : wt_sc;
+               if (wsc)
+                  for (unsigned oc = 1; oc < output_channels; oc++)
+                     if (wsc[oc] > norm)
+                        norm = wsc[oc];
+            }
+            uint16_t *fs16 = (uint16_t *)(b8 + groups * 64);
+            for (unsigned oc = 0; oc < output_channels; oc++)
+               fs16[oc] = _mesa_float_to_half((wsc ? wsc[oc] : wt_sc) / norm);
+         } else if (getenv("ROCKET_FS_FLOATS")) {
             const float *wsc = poperation->conv.weight_tensor->scales; /* per-axis */
             float wt_sc = poperation->conv.weight_tensor->scale;
             unsigned iw = poperation->conv.weight_tensor->dims[1];
