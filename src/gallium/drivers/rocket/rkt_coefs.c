@@ -822,6 +822,34 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
          memset(b8 + 0x400, 0, 0x0b90 - 0x400);
 
       /*
+       * ROCKET_FS_KEEP=<n>: keep the first n bytes of the float surface and
+       * zero the rest of it, up to 0x0b90.
+       *
+       * The extent of what this driver actually needs there has never been
+       * measured. 0x0b90 was picked because that is where the VENDOR's constant
+       * tail begins, which says nothing about mesa. What is known is only that
+       * keeping 0x400..0x0b90 works and zeroing all of it fails, so the answer
+       * is somewhere in those 1936 bytes.
+       *
+       * Round 30 ruled out reading it as a per-channel table: changing the first
+       * 256 bytes destroys all 128 output channels uniformly rather than the 64
+       * a 4-byte-per-channel layout would touch, and substituting a plausible
+       * large float fails exactly like substituting zero. So stop assigning it a
+       * meaning and measure its size instead.
+       *
+       * Sizes worth landing on, for conv2d-cal at ic=16 oc=128 k=5:
+       *    512 = 128 floats = one per output channel
+       *   1600 = 400 floats = ic*k*k, one output channel's worth of weights
+       *   1936 = the whole slice, which must pass, and 0 must fail
+       */
+      const char *keep = getenv("ROCKET_FS_KEEP");
+      if (keep && bufsize > 0x0b90) {
+         unsigned n = strtoul(keep, NULL, 0);
+         if (n < 0x0b90 - 0x400)
+            memset(b8 + 0x400 + n, 0, (0x0b90 - 0x400) - n);
+      }
+
+      /*
        * ROCKET_FS_TABLE_OVER / ROCKET_FS_HOLE: separate the two things round 28
        * changed together.
        *
