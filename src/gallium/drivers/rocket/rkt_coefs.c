@@ -718,8 +718,26 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
              * ROCKET_FS_FLOATS restores the old surface, ROCKET_FS_F0 sets this
              * word to something else.
              */
+            /*
+             * ROCKET_FS_FILL=<n>: write the word into the first n slots
+             * instead of just the first, 0 meaning fill the whole region.
+             *
+             * One word is enough at 128 output channels and at 16, measured
+             * both ways. It is NOT enough at 1024: mn_pw24 gets 297 of its
+             * 1024 channels with any single known-good word and 408 with the
+             * old per-weight float surface, which is worse than the surface it
+             * replaced. Whatever is consumed there scales with something this
+             * layer has more of, and the floats satisfy the requirement for
+             * more channels by accident than one word does on purpose.
+             */
             uint32_t *fs32 = (uint32_t *)(b8 + groups * 64);
-            fs32[0] = 0x1004;
+            unsigned cap = (bufsize - groups * 64) / sizeof(uint32_t);
+            const char *fill = getenv("ROCKET_FS_FILL");
+            unsigned n = fill ? strtoul(fill, NULL, 0) : 1;
+            if (n == 0 || n > cap)
+               n = cap;
+            for (unsigned i = 0; i < n; i++)
+               fs32[i] = 0x1004;
          } else if (getenv("ROCKET_FS_FLOATS") ||
                     getenv("ROCKET_FS_TABLE_OVER") || getenv("ROCKET_FS_HOLE")) {
             const float *wsc = poperation->conv.weight_tensor->scales; /* per-axis */
