@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
+
 #include "rkt_task.h"
 #include "rkt_ml.h"
 
@@ -237,7 +239,31 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
        * 0x30000000 flags). Window N's CNA CBUF input offset (0x1040 low) is the
        * cumulative staged input rows of the earlier windows, carried in the task.
        */
-      unsigned max_iwin = 91;
+      /*
+       * ROCKET_ROWWIN=N overrides the input rows staged per task.
+       *
+       * Round 60 put the depthwise error exactly here. The row maxdiff profile
+       * of a 112x112 depthwise, sampled every eighth row, is
+       *
+       *     1 1 1 1 1 1 1 1 1 1 1 1 200 200
+       *
+       * so rows 0 to 88 are within one of the reference, which is rounding,
+       * and rows 96 and 104 are garbage. With max_iwin 91 this loop emits 90
+       * output rows then 22, so task 0 is right and task 1 is wrong. The
+       * vendor's own capture of the same layer carries 0x4024 = 0x59 then 0x15,
+       * 90 rows then 22, so the SPLIT matches and it is the second window's
+       * setup that does not.
+       *
+       * That also explains why every regular shape in this project is perfect:
+       * they are 80x80 or smaller and take the single-task path below.
+       *
+       * Moving the boundary is the cheapest way to tell a per-window bug from
+       * a bug at one particular row. N >= 113 gives one task and the whole
+       * surface should come out right; N = 46 gives three and the error should
+       * start at the second one wherever that now falls.
+       */
+      const char *rw = getenv("ROCKET_ROWWIN");
+      unsigned max_iwin = rw ? (unsigned)strtoul(rw, NULL, 0) : 91;
       unsigned overlap = (operation->weights_height - 1) / 2;
       unsigned line_in = calc_line_stride(operation->input_width);
       unsigned line_out = calc_line_stride(operation->output_width);
