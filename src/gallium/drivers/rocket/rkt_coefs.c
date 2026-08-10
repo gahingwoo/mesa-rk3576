@@ -913,9 +913,23 @@ biases_done:
                 * the new target, so the DPU read zeros. Write it.
                 */
                if (getenv("ROCKET_SCALE_PTR")) {
+                  /*
+                   * ⚠ The operand VALUE stays mesa's, not the vendor's.
+                   *
+                   * Round 49 wrote the vendor's 0x0E0E into the slot mesa's
+                   * 0x5024 already points at and got an empty convolution,
+                   * because 0x0E0E violates the round 36 rule that mesa's
+                   * configuration imposes. Round 51 then moved the pointer with
+                   * 0x0E0E at the new target and failed identically, whichever
+                   * content the table held. Same failure, same cause.
+                   *
+                   * So move the pointer but keep a value mesa's own
+                   * configuration accepts. ROCKET_OP2 overrides it.
+                   */
+                  const char *o2 = getenv("ROCKET_OP2");
                   uint32_t *op2 = (uint32_t *)(b8 + groups * 64 +
                                                output_channels * 2);
-                  op2[0] = 0x0E0E;
+                  op2[0] = o2 ? (uint32_t)strtoul(o2, NULL, 0) : 0x1004;
                }
             }
             unsigned cap = (bufsize - groups * 64) / sizeof(uint32_t);
