@@ -843,13 +843,40 @@ biases_done:
              * spins forever. It did, on the board, and looked like a hang.
              * Write the table and skip the constant word with a flag instead.
              */
+            /*
+             * The slot holds the per-channel REQUANT MULTIPLIER, in_sc *
+             * wt_sc[oc] / out_sc, as fp16. Not the weight scale.
+             *
+             * Round 47 wrote the weight scale and every working shape broke,
+             * because conv2d-cal's weight scale is 3.9125464 and fp16 of that
+             * is 0x43d3, the value round 28 already proved fails. Reading the
+             * words rounds 36 and 37 swept, as fp16, gives the window directly:
+             *
+             *   pass   0.000474 0.00049 0.000521 0.002937 0.003059 0.003181 0.008331
+             *   fail   0.00013 and below, 2.13 and above
+             *
+             * and in_sc * wt_sc / out_sc for conv2d-cal is 0.00095521, inside
+             * it, while wt_sc alone is far outside. That also explains the
+             * magic word: 0x1004 is 0.00049, the same order as the real
+             * multiplier, and the vendor's captured entries are around 0.0012.
+             *
+             * ROCKET_SCALE_TABLE_WT writes the weight scale instead, which is
+             * what round 47 tested and is kept only so the comparison can be
+             * repeated.
+             */
             bool scale_table = getenv("ROCKET_SCALE_TABLE") != NULL;
             if (scale_table) {
                uint16_t *sc16 = (uint16_t *)(b8 + groups * 64);
                const float *wsc = poperation->conv.weight_tensor->scales;
                float wt_sc = poperation->conv.weight_tensor->scale;
-               for (unsigned oc = 0; oc < output_channels; oc++)
-                  sc16[oc] = _mesa_float_to_half(wsc ? wsc[oc] : wt_sc);
+               float in_sc = poperation->input_tensors[0]->scale;
+               float out_sc = poperation->output_tensors[0]->scale;
+               bool raw = getenv("ROCKET_SCALE_TABLE_WT") != NULL;
+               for (unsigned oc = 0; oc < output_channels; oc++) {
+                  float w = wsc ? wsc[oc] : wt_sc;
+                  sc16[oc] = _mesa_float_to_half(raw ? w
+                                                     : in_sc * w / out_sc);
+               }
             }
             unsigned cap = (bufsize - groups * 64) / sizeof(uint32_t);
             const char *fill = getenv("ROCKET_FS_FILL");
