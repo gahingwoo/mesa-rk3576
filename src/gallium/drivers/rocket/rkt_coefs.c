@@ -883,14 +883,26 @@ biases_done:
              * what round 47 tested and is kept only so the comparison can be
              * repeated.
              */
-            bool scale_table = getenv("ROCKET_SCALE_TABLE") != NULL;
+            /*
+             * DEFAULT since round 52, which measured it: the fp16 per-channel
+             * weight scale table, with the second operand moved past it, gives
+             * 128/128 on conv2d-cal, cal_k3 and cal_k1, the same as the old
+             * arrangement, and it is the vendor's layout rather than a
+             * constant sitting where a table belongs.
+             *
+             * ROCKET_SCALE_OFF restores the single word at groups*64.
+             */
+            bool scale_table = getenv("ROCKET_SCALE_OFF") == NULL;
             if (scale_table) {
                uint16_t *sc16 = (uint16_t *)(b8 + groups * 64);
                const float *wsc = poperation->conv.weight_tensor->scales;
                float wt_sc = poperation->conv.weight_tensor->scale;
                float in_sc = poperation->input_tensors[0]->scale;
                float out_sc = poperation->output_tensors[0]->scale;
-               bool raw = getenv("ROCKET_SCALE_TABLE_WT") != NULL;
+               /* The capture's entries match the scale implied by A at +0.998,
+                * so the weight scale is the content; the requant multiplier is
+                * kept behind ROCKET_SCALE_MUL for comparison. */
+               bool raw = getenv("ROCKET_SCALE_MUL") == NULL;
                for (unsigned oc = 0; oc < output_channels; oc++) {
                   float w = wsc ? wsc[oc] : wt_sc;
                   sc16[oc] = _mesa_float_to_half(raw ? w
@@ -912,7 +924,7 @@ biases_done:
                 * the pointer past the scale table but never wrote anything at
                 * the new target, so the DPU read zeros. Write it.
                 */
-               if (getenv("ROCKET_SCALE_PTR")) {
+               if (getenv("ROCKET_SCALE_OFF") == NULL) {
                   /*
                    * ⚠ The operand VALUE stays mesa's, not the vendor's.
                    *

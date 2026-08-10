@@ -728,7 +728,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
        * now so each can be attributed.
        */
       R_RDMA(0x5024, bias_addr + DIV_ROUND_UP(oc, 8) * 64 +
-                     (getenv("ROCKET_SCALE_PTR") ? oc * 2 : 0));
+                     (getenv("ROCKET_SCALE_OFF") ? 0 : oc * 2));
    }
    R_RDMA(0x5028, 0x00000000);
    R_RDMA(0x502c, 0x00000000);
