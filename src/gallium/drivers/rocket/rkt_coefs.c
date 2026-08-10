@@ -877,6 +877,27 @@ biases_done:
                   sc16[oc] = _mesa_float_to_half(raw ? w
                                                      : in_sc * w / out_sc);
                }
+               /*
+                * And the SECOND OPERAND surface, which round 46 forgot.
+                *
+                * The vendor's layout is [A/B/C][oc fp16 scales][0x0E0E, zeros],
+                * with 0x5024 pointing at that last part. mesa's 0x5024 points
+                * at groups*64, which is where the fp16 scales belong, so the
+                * word this driver writes there has been serving as the second
+                * operand all along. That is why sweeping it mattered and why
+                * the "bitfield rule" of round 36 exists at all: it describes
+                * what mesa's second operand tolerates, not a scale format.
+                *
+                * The vendor's second operand starts with 0x0E0E and is zero
+                * after it, identically in both captured models. Round 46 moved
+                * the pointer past the scale table but never wrote anything at
+                * the new target, so the DPU read zeros. Write it.
+                */
+               if (getenv("ROCKET_SCALE_PTR")) {
+                  uint32_t *op2 = (uint32_t *)(b8 + groups * 64 +
+                                               output_channels * 2);
+                  op2[0] = 0x0E0E;
+               }
             }
             unsigned cap = (bufsize - groups * 64) / sizeof(uint32_t);
             const char *fill = getenv("ROCKET_FS_FILL");
