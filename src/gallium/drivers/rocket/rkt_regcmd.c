@@ -319,7 +319,17 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    unsigned full_inh = operation->input_height;
    unsigned full_oh = operation->output_height;
    unsigned win_orows = task->output_height;   /* this window's output rows */
-   unsigned win_irows = task->input_height;     /* this window's staged input rows */
+   unsigned win_irows = task->input_height;     /* rows this window SPANS */
+   /*
+    * Rows this task actually STAGES. A window overlaps the one before it, and
+    * those rows are already in the CBUF, reachable through the reuse base at
+    * 0x103c. The vendor's capture of a 112x112 stride-1 depthwise writes both
+    * numbers for its second window: 0x102c carries 23, the span, while 0x1028,
+    * 0x1078 and 0x1098 carry 21, the rows brought in. Writing the span to all
+    * four stages the overlap twice, so every row after it sits two rows late
+    * and the window convolves shifted input.
+    */
+   unsigned stg_irows = task->staged_rows ? task->staged_rows : win_irows;
    bool capped = win_orows < full_oh;           /* a window of a larger output */
    unsigned wnum = task->num;
 
@@ -460,7 +470,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc * k * k));
    R_CNA(0x1020, (dw ? oc : ic) * k * k);
    R_CNA(0x1024, (k_word << 16) | (dw ? 1 : (oc - 1)));
-   R_CNA(0x1028, ((surf * win_irows) << 16) | (ic - 1));
+   R_CNA(0x1028, ((surf * stg_irows) << 16) | (ic - 1));
    R_CNA(0x102c, ((inw - 1) << 16) | (win_irows - 1));
    R_CNA(0x1030, (wbpk << 16) | (ow - 1));
    R_CNA(0x1034, ow * win_orows - 1);
@@ -498,7 +508,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x106c, 0x00000000);
    R_CNA(0x1070, 0x00000000);
    R_CNA(0x1074, 0x00000000);
-   R_CNA(0x1078, ((inw - 1) << 16) | (win_irows - 1));
+   R_CNA(0x1078, ((inw - 1) << 16) | (stg_irows - 1));
    R_CNA(0x107c, ic - 1);
    /* stride-2: depthwise (conv0) uses 0x00000101; a normal conv needs the
     * 0x0202 SURF_STRIDE high field (vendor capture of this k=5 s=2 conv). */
@@ -566,7 +576,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x108c, 0x000f000f);
    R_CNA(0x1090, inw * 4);
    R_CNA(0x1094, inw * full_inh);
-   R_CNA(0x1098, (inw * win_irows + 3) & ~3u);
+   R_CNA(0x1098, (inw * stg_irows + 3) & ~3u);
    R_CNA(0x109c, 0x00000000);
    R_CNA(0x1100, 0x00000000);
    R_CNA(0x1104, 0x00000000);

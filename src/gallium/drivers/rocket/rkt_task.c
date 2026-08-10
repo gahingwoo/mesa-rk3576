@@ -269,6 +269,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
       unsigned line_out = calc_line_stride(operation->output_width);
       unsigned out_start = 0;
       unsigned cbuf_rows = 0;
+      unsigned staged_end = 0;   /* input rows already in the CBUF */
 
       while (out_start < full_oh) {
          struct split_task task = {0};
@@ -285,9 +286,38 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
          task.input_banks = available_input_banks;
          task.weights_banks = available_weights_banks;
          task.input_data_entries = task.input_banks * operation->cbuf_entries_per_bank;
+         /*
+          * A window overlaps the one before it by `overlap` rows, and those
+          * rows are ALREADY in the CBUF. Staging them again writes them a
+          * second time at the next free CBUF row, so everything after them
+          * sits `overlap` rows too late and the window convolves shifted
+          * input. That is the whole of the depthwise error: round 60 measured
+          * rows 0 to 88 within one of the reference and rows 96 and 104
+          * garbage, on a split of 90 output rows then 22.
+          *
+          * The vendor's capture of this exact layer writes both numbers for
+          * its second window and they differ: 0x102c carries 23, the rows the
+          * window spans, while 0x1028, 0x1078 and 0x1098 carry 21, the rows it
+          * stages. mesa wrote 23 to all four.
+          *
+          * So stage from the first row that is not already there, and let the
+          * reuse base at 0x103c reach back for the rest.
+          *
+          * ROCKET_STAGE_ALL=1 restores the old behaviour, and is the control:
+          * it has to reproduce the broken second window exactly.
+          */
+         unsigned new_lo = MAX2(in_lo, staged_end);
+         unsigned staged = (in_hi >= new_lo) ? in_hi - new_lo + 1 : 0;
+
+         if (getenv("ROCKET_STAGE_ALL")) {
+            new_lo = in_lo;
+            staged = win_irows;
+         }
+
          task.output_height = win_orows;
          task.input_height = win_irows;
-         task.input_offset = in_lo * line_in;
+         task.staged_rows = staged;
+         task.input_offset = new_lo * line_in;
          task.output_offset = out_start * line_out;
          task.cbuf_input_row_start = cbuf_rows;
          task.cbuf_reuse_row = in_lo;
@@ -298,7 +328,8 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
          task.atomic_count = task.output_width * win_orows;
 
          util_dynarray_append(&operation->tasks, struct split_task, task);
-         cbuf_rows += win_irows;
+         cbuf_rows += staged;
+         staged_end = in_hi + 1;
          out_start = out_end;
       }
       return;

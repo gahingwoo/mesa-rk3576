@@ -54,6 +54,18 @@ struct split_task {
    unsigned cbuf_input_row_start;
    unsigned cbuf_reuse_row;
 
+   /*
+    * Input rows this task actually STAGES, which is not the same as the rows
+    * its window covers once a window overlaps the one before it.
+    *
+    * The vendor's capture of a 112x112 stride-1 depthwise writes both numbers
+    * for its second window and they differ: 0x102c carries 23, the rows the
+    * window spans, while 0x1028, 0x1078 and 0x1098 all carry 21, the rows it
+    * brings in. The first two of the 23 are already in the CBUF from the
+    * window before, and the reuse base at 0x103c points back at them.
+    */
+   unsigned staged_rows;
+
    unsigned output_width;
    unsigned output_height;
    unsigned output_channels;
