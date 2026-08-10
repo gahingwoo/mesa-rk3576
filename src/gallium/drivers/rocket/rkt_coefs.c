@@ -815,7 +815,36 @@ biases_done:
              * layer has more of, and the floats satisfy the requirement for
              * more channels by accident than one word does on purpose.
              */
+            /*
+             * ROCKET_SCALE_TABLE: write the per-channel weight scale as fp16,
+             * one entry per output channel, which is what the vendor puts here.
+             *
+             * Decoded from the runtime capture. The surface 0x5020 points at is
+             *
+             *    [A/B/C table]                 64 B per 8 channels regular,
+             *                                  48 B per 8 channels depthwise
+             *    [oc x fp16 weight scale]      2 bytes per channel
+             *    0x5024 ->  0x0E0E, then zeros
+             *
+             * and the 32 uint16 immediately before the 0x5024 target decode as
+             * fp16 matching the per-channel scale implied by A at +0.998.
+             *
+             * That is what this driver has been writing a single magic word
+             * into: mesa's 0x5024 is bias_addr + groups*64, which lands ON this
+             * table rather than past it, and the constant 0x1004 found by
+             * sweeping is simply fp16 0.00049, a plausible small scale. So the
+             * bitfield rule fitted in rounds 36 and 37 was describing valid
+             * fp16 encodings all along.
+             */
             uint32_t *fs32 = (uint32_t *)(b8 + groups * 64);
+            if (getenv("ROCKET_SCALE_TABLE")) {
+               uint16_t *sc16 = (uint16_t *)(b8 + groups * 64);
+               const float *wsc = poperation->conv.weight_tensor->scales;
+               float wt_sc = poperation->conv.weight_tensor->scale;
+               for (unsigned oc = 0; oc < output_channels; oc++)
+                  sc16[oc] = _mesa_float_to_half(wsc ? wsc[oc] : wt_sc);
+               goto biases_done;
+            }
             unsigned cap = (bufsize - groups * 64) / sizeof(uint32_t);
             const char *fill = getenv("ROCKET_FS_FILL");
             unsigned n = fill ? strtoul(fill, NULL, 0) : 1;

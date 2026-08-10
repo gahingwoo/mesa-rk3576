@@ -712,7 +712,16 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
       R_RDMA(0x5020, bias_addr);
       /* Second SDP operand points just past the [A|B|C] bias structure
        * (DIV_ROUND_UP(oc,8)*64 bytes); it lands in the zeroed pad of the bias bo. */
-      R_RDMA(0x5024, bias_addr + DIV_ROUND_UP(oc, 8) * 64);
+      /*
+       * The second operand sits PAST the per-channel fp16 scale table, not on
+       * it. The runtime capture puts 0x5020 at the A/B/C table, then oc fp16
+       * scale entries, then 0x5024: for 32 output channels the vendor's
+       * 0x5020 to 0x5024 delta is 320 bytes, which is 256 of table plus 64 of
+       * scales, while this line computes 256. ROCKET_SCALE_TABLE fills those
+       * entries, so the pointer has to clear them.
+       */
+      R_RDMA(0x5024, bias_addr + DIV_ROUND_UP(oc, 8) * 64 +
+                     (getenv("ROCKET_SCALE_TABLE") ? oc * 2 : 0));
    }
    R_RDMA(0x5028, 0x00000000);
    R_RDMA(0x502c, 0x00000000);
