@@ -720,8 +720,15 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
        * scales, while this line computes 256. ROCKET_SCALE_TABLE fills those
        * entries, so the pointer has to clear them.
        */
+      /*
+       * ⚠ ROCKET_SCALE_PTR is SEPARATE from ROCKET_SCALE_TABLE on purpose.
+       * Round 46 changed both together, writing the fp16 table AND moving this
+       * pointer past it, and the shapes that already worked went from 128/128
+       * to 0/128. Two changes, one result, nothing learned. They are two knobs
+       * now so each can be attributed.
+       */
       R_RDMA(0x5024, bias_addr + DIV_ROUND_UP(oc, 8) * 64 +
-                     (getenv("ROCKET_SCALE_TABLE") ? oc * 2 : 0));
+                     (getenv("ROCKET_SCALE_PTR") ? oc * 2 : 0));
    }
    R_RDMA(0x5028, 0x00000000);
    R_RDMA(0x502c, 0x00000000);
