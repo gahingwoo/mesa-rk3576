@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "rkt_regcmd.h"
+#include "rkt_coefs.h"
 #include "rkt_ml.h"
 #include "rkt_registers.h"
 
@@ -727,7 +728,14 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
        * to 0/128. Two changes, one result, nothing learned. They are two knobs
        * now so each can be attributed.
        */
-      R_RDMA(0x5024, bias_addr + DIV_ROUND_UP(oc, 8) * 64 +
+      /*
+       * The table in front of the fp16 entries is a different size for a
+       * depthwise layer: 48 byte records rather than 64, and twice as many of
+       * them. rkt_coef_table_bytes() is what rkt_fill_biases() lays the buffer
+       * out with, so this pointer is computed from the same expression instead
+       * of repeating the regular conv's arithmetic here.
+       */
+      R_RDMA(0x5024, bias_addr + rkt_coef_table_bytes(dw, oc) +
                      (getenv("ROCKET_SCALE_OFF") ? 0 : oc * 2));
    }
    R_RDMA(0x5028, 0x00000000);
