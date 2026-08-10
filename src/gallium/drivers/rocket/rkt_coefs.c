@@ -837,21 +837,28 @@ biases_done:
              * fp16 encodings all along.
              */
             uint32_t *fs32 = (uint32_t *)(b8 + groups * 64);
-            if (getenv("ROCKET_SCALE_TABLE")) {
+            /*
+             * ⚠ No `goto biases_done` here: that label is EARLIER in the
+             * function, so jumping to it re-executes everything between and
+             * spins forever. It did, on the board, and looked like a hang.
+             * Write the table and skip the constant word with a flag instead.
+             */
+            bool scale_table = getenv("ROCKET_SCALE_TABLE") != NULL;
+            if (scale_table) {
                uint16_t *sc16 = (uint16_t *)(b8 + groups * 64);
                const float *wsc = poperation->conv.weight_tensor->scales;
                float wt_sc = poperation->conv.weight_tensor->scale;
                for (unsigned oc = 0; oc < output_channels; oc++)
                   sc16[oc] = _mesa_float_to_half(wsc ? wsc[oc] : wt_sc);
-               goto biases_done;
             }
             unsigned cap = (bufsize - groups * 64) / sizeof(uint32_t);
             const char *fill = getenv("ROCKET_FS_FILL");
             unsigned n = fill ? strtoul(fill, NULL, 0) : 1;
             if (n == 0 || n > cap)
                n = cap;
-            for (unsigned i = 0; i < n; i++)
-               fs32[i] = 0x1004;
+            if (!scale_table)
+               for (unsigned i = 0; i < n; i++)
+                  fs32[i] = 0x1004;
          } else if (getenv("ROCKET_FS_FLOATS") ||
                     getenv("ROCKET_FS_TABLE_OVER") || getenv("ROCKET_FS_HOLE")) {
             const float *wsc = poperation->conv.weight_tensor->scales; /* per-axis */
