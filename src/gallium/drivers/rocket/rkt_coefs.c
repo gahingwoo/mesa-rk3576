@@ -297,7 +297,26 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
       uint8_t pad = zero_point - 0x80;
       unsigned oc_n = output_channels_real;
 
-      memset(weights_out, 0, weights_size);
+      /*
+       * Fill with the NEUTRAL weight, not with zero.
+       *
+       * Each 16 byte unit holds three [R,G,B,pad] groups and a fourth group
+       * that no kx reaches, so those four bytes keep whatever the memset left.
+       * A stored byte is w - 0x80 and the hardware subtracts the weight zero
+       * point through B, so the effective weight of a lane is
+       * stored - (wt_zp - 0x80). Zero therefore means -(wt_zp - 0x80), which
+       * is -23 for conv0 whose weight zero point is 151, not nothing: twelve
+       * lanes per output channel multiply real input data by -23.
+       *
+       * The neutral value is pad, which is exactly what the alpha lane beside
+       * them already gets. This is the same mistake the depthwise buffer had
+       * in its zero point lanes, and it hides on any per-axis tensor because
+       * there the zero point is 0 and the two agree.
+       *
+       * ROCKET_FC_ZERO_PAD restores the memset to zero as the control.
+       */
+      memset(weights_out, getenv("ROCKET_FC_ZERO_PAD") ? 0 : pad,
+             weights_size);
 
       for (int ky = 0; ky < weights_width; ky++) {
          for (unsigned oc = 0; oc < oc_n; oc++) {
