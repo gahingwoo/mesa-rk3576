@@ -308,6 +308,32 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
          fc_scale |= (1 << 14);
       int32_t fc_off = (int32_t)task->output_zero_point - 0x80;
 
+      /*
+       * ROCKET_FC_CVT_DOWN, the same trade the generic path makes.
+       *
+       * The OUT_CVT computes (accumulator * cvt_scale) >> shift in signed
+       * int32. conv0's accumulator reaches 27 * 128 * 151, which is 2^19, and
+       * cvt_scale is 0x76be, 2^14.9, so the product is 2^33.9 and wraps for
+       * every accumulator above 70646. Scaling the multiplier down by T bits
+       * and the shift by T is arithmetically identical and keeps the product
+       * in range.
+       *
+       * Measured: conv0 is 99.5 percent of pixels exact with a tail off by
+       * more than 8, and only 8 percent of the failures sit at an output rail,
+       * so the tail is not clipping. A wrap on the largest accumulators is the
+       * right size and the right shape for it.
+       *
+       * The generic path's ROCKET_CVT_DOWN does NOT reach here: it lives in
+       * the generic emitter and this is fill_regcmd_firstconv. Round 88 swept
+       * it against conv0 and measured nothing, twice over, because 2 would not
+       * have been enough either.
+       */
+      unsigned fc_down = rkt_env_u32("ROCKET_FC_CVT_DOWN", 0);
+      if (fc_down > fc_shift)
+         fc_down = fc_shift;
+      fc_scale >>= fc_down;
+      fc_shift -= fc_down;
+
       R_DPU(0x40ac, rkt_env_u32("ROCKET_FC_OFFSET", (uint32_t)fc_off));
       R_DPU(0x40b0, rkt_env_u32("ROCKET_FC_SCALE", fc_scale));
       R_DPU(0x40b4, rkt_env_u32("ROCKET_FC_SHIFT", fc_shift));
