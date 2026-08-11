@@ -308,6 +308,24 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     */
    unsigned ic = task->input_channels_real;
    unsigned oc = task->output_channels_real;
+   /*
+    * ROCKET_OC_OUT_ADD: what the OUTPUT side is told the channel count is.
+    *
+    * With the depthwise weight buffer laid out in groups of 64, a 1024 channel
+    * layer computes 992 of its 1024 channels and the last 32 come out
+    * constant. The dead tail does not move when the weight group size changes
+    * from 32 to 64 to 128, and it does not move when the coefficient table
+    * grows, so neither buffer owns it, and 992 is 1023 with its low five bits
+    * cleared. That is the shape of a channel count the output side rounds DOWN
+    * to a multiple of 32.
+    *
+    * This adds to the value written into the four registers that carry the
+    * output channel count, and nothing else, so a sweep says whether the tail
+    * is an off-by-a-group there or somewhere that does not take a count at
+    * all.
+    */
+   const char *oca = getenv("ROCKET_OC_OUT_ADD");
+   unsigned oc_out = oca ? (unsigned)((int)oc + atoi(oca)) : oc;
    bool dw = operation->depthwise;
 
    /*
@@ -588,7 +606,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    /* CORE */
    R_CORE(0x3018, 0x10000000 | (dw ? 0x0a : 0x01));
    R_CORE(0x301c, (dpu_lines << 16) | (ow - 1));
-   R_CORE(0x3020, oc - 1);
+   R_CORE(0x3020, oc_out - 1);
    R_CORE(0x3024, 0x00000000);
 
    /* DPU */
@@ -600,8 +618,8 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x4020, ow - 1);
    R_DPU(0x4024, dpu_lines);
    R_DPU(0x4028, 0x00000000);
-   R_DPU(0x402c, oc - 1);
-   R_DPU(0x4030, ((oc - 1) << 16) | (dw ? 0x0310 : 0x0710));
+   R_DPU(0x402c, oc_out - 1);
+   R_DPU(0x4030, ((oc_out - 1) << 16) | (dw ? 0x0310 : 0x0710));
    R_DPU(0x4034, (dpu_lines << 16) | (ow - 1));
    R_DPU(0x4038, dw ? 0x00100092 : 0x00120080);
    R_DPU(0x403c, 0x00000000);
@@ -703,7 +721,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    /* DPU_RDMA */
    R_RDMA(0x500c, ow - 1);
    R_RDMA(0x5010, dpu_lines);
-   R_RDMA(0x5014, oc - 1);
+   R_RDMA(0x5014, oc_out - 1);
    R_RDMA(0x5018, 0x00000000);
    if (getenv("ROCKET_RK3588_SDP")) {
       /*
