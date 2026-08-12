@@ -62,6 +62,13 @@ calc_line_stride(unsigned width)
    return width * ATOMIC_K_SIZE * sizeof(uint8_t);
 }
 
+static bool
+rkt_env_bool(const char *name, bool def)
+{
+   const char *s = getenv(name);
+   return s ? atoi(s) != 0 : def;
+}
+
 static void
 calc_explicit_padding(const struct rkt_operation *operation,
                       unsigned *pad_top, unsigned *pad_bottom,
@@ -223,8 +230,21 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
     * (depthwise 3x3 / pointwise) is handled here; other shapes use the generic
     * path below.
     */
+   /*
+    * ROCKET_STRIDE_WIN=0 puts the stride == 1 gate back, which is the control:
+    * with it, a stride 2 layer falls through to the slice splitter below.
+    *
+    * That fall-through is what broke MobileNet. The splitter below is the
+    * RK3588 derived one and it fills top_slice and bottom_slice, not the
+    * RK3576 fields this encoder reads, so staged_rows, input_offset,
+    * cbuf_input_row_start and cbuf_reuse_row all stay zero. Round 104 measured
+    * op3, a 112 wide depthwise at stride 2, at 1 of 64 channels with the whole
+    * surface at maxdiff 255 and 95.6 percent of the bad pixels on a rail,
+    * while op2 before it matched the offline model exactly.
+    */
    if (operation->soc == RKT_SOC_RK3576 && operation->input_channels > 4 &&
-       operation->input_width >= 112 && operation->stride == 1) {
+       operation->input_width >= 112 &&
+       (operation->stride == 1 || rkt_env_bool("ROCKET_STRIDE_WIN", true))) {
       unsigned full_oh = operation->output_height;
       unsigned in_h = operation->input_height;
       /*
@@ -264,7 +284,8 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
        */
       const char *rw = getenv("ROCKET_ROWWIN");
       unsigned max_iwin = rw ? (unsigned)strtoul(rw, NULL, 0) : 91;
-      unsigned overlap = (operation->weights_height - 1) / 2;
+      unsigned stride = operation->stride;
+      unsigned kh = operation->weights_height;
       unsigned line_in = calc_line_stride(operation->input_width);
       unsigned line_out = calc_line_stride(operation->output_width);
       unsigned out_start = 0;
@@ -273,10 +294,27 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
 
       while (out_start < full_oh) {
          struct split_task task = {0};
-         unsigned in_lo = (out_start >= overlap) ? out_start - overlap : 0;
-         unsigned out_end = MIN2(full_oh, in_lo + max_iwin - overlap);
+         /*
+          * Output row o reads input rows o*stride - pad_top through
+          * o*stride - pad_top + kh - 1. The old form of this was written for
+          * stride 1 only, where that is o - overlap through o + overlap, and
+          * it under-staged a stride 2 layer by half: for a 112 to 56 layer it
+          * asked for 57 of the 112 input rows in a single window, so every
+          * output row past the middle convolved rows that were never there.
+          *
+          * At stride 1 this reduces to exactly the old numbers, which is the
+          * check that matters: 90 output rows then 22, staging 91 then 21.
+          */
+         unsigned base = out_start * stride;
+         unsigned in_lo = (base >= pad_top) ? base - pad_top : 0;
+         unsigned max_hi = in_lo + max_iwin - 1;
+         /* largest out_end whose last input row still fits the window */
+         unsigned span = max_hi + pad_top + 1;
+         unsigned out_end = (span >= kh) ? (span - kh) / stride + 1 : out_start + 1;
+         out_end = MIN2(full_oh, MAX2(out_end, out_start + 1));
          unsigned win_orows = out_end - out_start;
-         unsigned in_hi = MIN2(in_h - 1, (out_end - 1) + overlap);
+         unsigned hi = (out_end - 1) * stride + kh - 1;
+         unsigned in_hi = MIN2(in_h - 1, (hi >= pad_top) ? hi - pad_top : 0);
          unsigned win_irows = in_hi - in_lo + 1;
          bool last = out_end >= full_oh;
 

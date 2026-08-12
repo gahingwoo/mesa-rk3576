@@ -696,7 +696,23 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * old float surface, so whatever is wrong with depthwise is elsewhere, and
     * this is the first concrete difference found since.
     */
-   bool dw_split = split || (dw && getenv("ROCKET_DW_SPLITVALS"));
+   /*
+    * A DEPTHWISE always takes the split pair, whatever its stride. Board,
+    * round 107, on mn_dw1 with only its stride patched to 2 in the flatbuffer:
+    * 2 of 32 channels with the whole surface at maxdiff 255 by the stride key,
+    * 32 of 32 at maxdiff 1 with this. mn_dw1 itself at stride 1 does not move,
+    * because it already took the split pair, and conv2d-cal, a stride 2
+    * REGULAR conv, is untouched by this because it is not depthwise.
+    *
+    * ROCKET_DW_NOSPLITVALS restores the stride key, and is the control.
+    *
+    * ROCKET_CBUF_DERIVE fixes the same case by the vendor's own rule, keying
+    * both registers off whether the op fits in one row window rather than off
+    * the stride at all. That is the more general answer and it is measured to
+    * work here too, but it changes REGULAR convs as well and only one of them
+    * has been checked against it, so it stays a knob until the whole set has.
+    */
+   bool dw_split = split || (dw && !getenv("ROCKET_DW_NOSPLITVALS"));
    R_CNA(0x1018, (dw_split ? 0x40000505 : 0x40000404) | (wnum > 0 ? 0x80000000 : 0));
    R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc * k * k));
    R_CNA(0x1020, (dw ? oc : ic) * k * k);
