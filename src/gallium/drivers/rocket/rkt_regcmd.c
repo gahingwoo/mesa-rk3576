@@ -836,7 +836,21 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_DPU(0x4034, (dpu_lines << 16) | (ow - 1));
    R_DPU(0x4038, dw ? 0x00100092 : 0x00120080);
    R_DPU(0x403c, 0x00000000);
-   R_DPU(0x4044, dw ? 0x00000000 : 0x00000001);
+   /*
+    * DPU 0x4044, one bit, and it is one for a regular conv and zero for a
+    * depthwise. That difference has the shape of the residual.
+    *
+    * Modelling the requant offline against the CPU reference, with the exact
+    * accumulator these models produce, splits the three of them cleanly:
+    *
+    *   mn_dw1      board 85.50% exact, all low | half-up 99.97% | TRUNCATE 84.41%, all low
+    *   conv2d-cal  board 99.99% exact, none low | HALF-UP 99.98% | truncate 75.42%, all low
+    *
+    * So the regular path rounds the final shift half up and the depthwise path
+    * truncates it, and the only single-bit register that tracks that split is
+    * this one. ROCKET_DPU_4044 forces it either way on both paths.
+    */
+   R_DPU(0x4044, rkt_env_u32("ROCKET_DPU_4044", dw ? 0x00000000 : 0x00000001));
    R_DPU(0x4048, 0x80000000);
    R_DPU(0x404c, 0x7fffffff);
    /*
