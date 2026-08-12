@@ -356,6 +356,26 @@ compile_operation(struct rkt_ml_subgraph *subgraph,
          rkt_dump_buffer(regcmd, "regcmd", 0, i, regcmd_offset,
                          (size + 4) * sizeof(uint64_t));
 
+      /*
+       * ROCKET_DUMP_REGCMD=1 prints the assembled register stream to stderr,
+       * one entry per line, so two runs that differ in one model parameter can
+       * be diffed from the console log alone. dump_bos writes files, which do
+       * not come back from the board.
+       *
+       * The same ordered-write diff against the vendor is what found the
+       * PC_TASK_CON field layout; this is the same instrument pointed at two
+       * of our own runs instead.
+       */
+      if (getenv("ROCKET_DUMP_REGCMD")) {
+         const uint64_t *rc = (const uint64_t *)(regcmd + regcmd_offset);
+         for (unsigned e = 0; e < size; e++) {
+            uint64_t w = rc[e];
+            fprintf(stderr, "RC t%u %02u t=%04x r=%04x v=%08x\n", i, e,
+                    (unsigned)(w >> 48), (unsigned)(w & 0xffff),
+                    (unsigned)((w >> 16) & 0xffffffff));
+         }
+      }
+
       regcmd_offset += ALIGN(size * sizeof(uint64_t), 64);
    }
 

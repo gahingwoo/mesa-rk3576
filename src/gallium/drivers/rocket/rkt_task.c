@@ -62,6 +62,13 @@ calc_line_stride(unsigned width)
    return width * ATOMIC_K_SIZE * sizeof(uint8_t);
 }
 
+static uint32_t
+rkt_env_u32(const char *name, uint32_t def)
+{
+   const char *s = getenv(name);
+   return s ? (uint32_t)strtoul(s, NULL, 0) : def;
+}
+
 static bool
 rkt_env_bool(const char *name, bool def)
 {
@@ -242,8 +249,33 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
     * surface at maxdiff 255 and 95.6 percent of the bad pixels on a rail,
     * while op2 before it matched the offline model exactly.
     */
+   /*
+    * How much input CBUF one task may stage. Measured on a ROCK 4D by holding
+    * the channel count fixed and walking the width, on depthwise layers cut
+    * from mn_dw25 so nothing but the size changes:
+    *
+    *   2450 entries pass, 2592 fail, at 64 channels
+    *   1936 entries pass at 128 channels, a count that had only ever failed
+    *   3108 entries fail at 32 channels, a count that passes everywhere else
+    *
+    * So it is a capacity, not a channel count, and it sits at five banks. The
+    * 91 that was hardcoded here is that same capacity divided by the one case
+    * it was measured on: 2560 / 28 entries per row at 32 channels and 112 wide
+    * is 91.4. Deriving it reproduces that 91 exactly and fixes every size the
+    * literal got wrong.
+    *
+    * calc_input_banks is allowed fifteen banks, three times what the hardware
+    * will actually stage, and the generic path below never checks. The 112
+    * wide layers only ever worked because this path capped them by accident.
+    *
+    * ROCKET_CBUF_ENTRIES overrides the budget.
+    */
+   unsigned usable_entries =
+      rkt_env_u32("ROCKET_CBUF_ENTRIES", 5 * operation->cbuf_entries_per_bank);
+   bool over_budget = entries_per_slice * operation->input_height > usable_entries;
+
    if (operation->soc == RKT_SOC_RK3576 && operation->input_channels > 4 &&
-       operation->input_width >= 112 &&
+       (operation->input_width >= 112 || over_budget) &&
        (operation->stride == 1 || rkt_env_bool("ROCKET_STRIDE_WIN", true))) {
       unsigned full_oh = operation->output_height;
       unsigned in_h = operation->input_height;
@@ -283,7 +315,8 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
        * start at the second one wherever that now falls.
        */
       const char *rw = getenv("ROCKET_ROWWIN");
-      unsigned max_iwin = rw ? (unsigned)strtoul(rw, NULL, 0) : 91;
+      unsigned max_iwin = rw ? (unsigned)strtoul(rw, NULL, 0)
+                             : MAX2(usable_entries / entries_per_slice, 1u);
       unsigned stride = operation->stride;
       unsigned kh = operation->weights_height;
       unsigned line_in = calc_line_stride(operation->input_width);
