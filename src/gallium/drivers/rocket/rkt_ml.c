@@ -617,8 +617,8 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
           * the board's feature BO). The generic atomic layout (32 B/pixel) makes
           * the CNA read garbage and the conv output collapses to the zero-point.
           */
-         input_size = operation->input_width * operation->input_height *
-                      operation->input_channels;
+         input_size = rkt_fc_width(operation->input_width) *
+                      operation->input_height * operation->input_channels;
       } else {
          unsigned input_channels_1 =
             DIV_ROUND_UP(operation->input_channels, FEATURE_ATOMIC_SIZE) * 2;
@@ -730,9 +730,26 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
          uint8_t *map = pipe_buffer_map(pcontext, &input_tensor->base,
                                         PIPE_MAP_WRITE, &transfer_out);
 
-         memcpy(map, inputs[i],
-                operation->input_width * operation->input_height *
-                input_channels);
+         unsigned row = operation->input_width * input_channels;
+         unsigned stride = rkt_fc_width(operation->input_width) *
+                           input_channels;
+
+         if (stride == row) {
+            memcpy(map, inputs[i], row * operation->input_height);
+         } else {
+            /*
+             * The widened first-conv input. Every row keeps its real pixels and
+             * the columns past them hold the input zero point, so the last
+             * window reads a real byte where the hardware would otherwise
+             * generate a pad of zero. See rkt_fc_width().
+             */
+            const uint8_t *src = inputs[i];
+            for (unsigned y = 0; y < operation->input_height; y++) {
+               memcpy(map + y * stride, src + y * row, row);
+               memset(map + y * stride + row,
+                      (uint8_t)operation->input_zero_point, stride - row);
+            }
+         }
          pipe_buffer_unmap(pcontext, transfer_out);
 
          if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS))

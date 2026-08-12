@@ -185,4 +185,40 @@ bool rkt_is_depthwise(const struct pipe_ml_operation *poperation);
 void rkt_dump_buffer(const uint8_t *ptr, char *name, int operation_nr,
                      int suboperation_nr, int offset, unsigned size);
 
+/*
+ * The RK3576 first conv's right hand edge.
+ *
+ * Board measurement, rounds 94 to 97: the last output column is the only one
+ * that reads a padded tap, and the byte it is fed is a raw zero, before the
+ * CNA's per-lane values are applied. With those set to -128, which is what the
+ * input's zero point of 128 requires for real pixels, that pad contributes
+ * -128 * w instead of nothing, and it is the whole of conv0's residual.
+ *
+ * Nothing steers that byte. 0x1084 was swept over 0x00, 0x40 and 0x80 and only
+ * the row pad moved; 0x1060 is inert; of the two trailing pad fields in 0x1080
+ * one is load bearing and the other changes nothing at all.
+ *
+ * So do not use the hardware's right pad. Widen the input in memory to a whole
+ * number of 16 byte units past what the last window reads, fill the extra
+ * columns with the input zero point, and tell the CNA the image is that wide.
+ * The last window then reads real bytes and no pad is generated. 240 is the
+ * first such width for a 224 wide image: 240 * 3 is 720, a whole 45 units, and
+ * the 0x1044 low field stays at the 15 the capture already held.
+ *
+ * ROCKET_FC_WIDE=0 restores the narrow input, which is the control.
+ */
+static inline bool
+rkt_fc_wide(void)
+{
+   const char *s = getenv("ROCKET_FC_WIDE");
+   return s ? atoi(s) != 0 : true;
+}
+
+static inline unsigned
+rkt_fc_width(unsigned input_width)
+{
+   return rkt_fc_wide() ? align(input_width + 1, FEATURE_ATOMIC_SIZE)
+                        : input_width;
+}
+
 #endif /* RKT_ML_H */
