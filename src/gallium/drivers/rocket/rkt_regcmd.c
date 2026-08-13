@@ -556,7 +556,29 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    bool capped = win_orows < full_oh;           /* a window of a larger output */
    unsigned wnum = task->num;
 
-   unsigned surf = inw * ic / 64;                /* input CBUF surface stride */
+   /*
+    * Input CBUF surface stride. A row costs inw * DIV_ROUND_UP(ic, 16) feature
+    * atomics of 16 bytes, and this counts them in 64 byte units, so it is
+    * inw * atomics / 4. Writing it as inw * ic / 64 is the same thing only
+    * when ic is a multiple of 16, and it truncates.
+    *
+    * Board: at 32 channels the truncation costs half a unit on every ODD
+    * width, and every odd width measured fails while every even one passes.
+    * dw32w71 is 2 of 32 channels and dw32w72 beside it is 32 of 32, one row
+    * window each and well inside the CBUF budget, so nothing else separates
+    * them. 64 channels never truncates, inw * 4 / 4 being exact, and 64
+    * channel layers fail for a different reason.
+    *
+    * This form reproduces the old value exactly on every case that passes
+    * today: 112 wide at 16, 32 and 64 channels, 96 wide at 16, 32 and 64, 44
+    * wide at 128, and 7 wide at 1024.
+    *
+    * ROCKET_SURF_TRUNC=1 restores the truncating form.
+    */
+   unsigned surf = getenv("ROCKET_SURF_TRUNC")
+                      ? inw * ic / 64
+                      : DIV_ROUND_UP(inw * DIV_ROUND_UP(ic, FEATURE_ATOMIC_SIZE),
+                                     4);
    unsigned wbpk = dw ? (k * k * ic / 8) : (ic * k * k * 2); /* weight bytes/kernel */
    /* k_word tracks the kernel extent: per-byte = (k-1) (k=3 -> 0x0202, k=5 ->
     * 0x0404). Was hard-coded to the k=3 value, which mis-fetched weights for k=5. */
