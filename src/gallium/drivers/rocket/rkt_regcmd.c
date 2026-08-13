@@ -703,23 +703,26 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x100c, (dw && !getenv("ROCKET_DW_STDMODE")) ? 0x1 : 0x0);
    R_CNA(0x1010, 0x00000fff);
    R_CNA(0x1014, (s << 3) | s);
-   /* stride-2 wants 0x...0404 (both the conv0 capture and this k=5 s=2 conv);
-    * 0x...0505 was the stride-1 value the generic path was calibrated on. */
    /*
-    * ROCKET_CBUF_DERIVE: 0x1018 and 0x1040 are keyed off the stride here, and
-    * the vendor does not key them off the stride. Compiling .rknn across a width
-    * and channel sweep (vendor-capture/gen_geom.py) flips both exactly where the
-    * op stops fitting in one row window: 16 channels at 128x128 is one window
-    * and reads 0x40000404 / 0x10000000, 144x144 splits and reads 0x40000505 /
-    * 0x14000000, and holding 80x80 while raising the input channels flips at the
-    * same place (32 in one window, 48 split).
+    * 0x1018 and 0x1040 say whether the layer is dispatched as more than one
+    * row window. They have nothing to do with the stride.
     *
-    * ⚠ Not the default, because cal_s1 computes correctly WITH the stride-keyed
-    * value where the vendor would use the other one, so these two tolerate being
-    * wrong at least there. This is a knob to A/B, not a fix to ship.
+    * This used to be `s != 2`, fitted to the two captures the project had, and
+    * the derived form was left behind a knob because cal_s1 computes correctly
+    * with the stride keyed value where the vendor would use the other one. So
+    * these two tolerate being wrong, sometimes, which is why it took a shape
+    * that does not tolerate it to settle them.
+    *
+    * Settled against the vendor's own compiler rather than against captures.
+    * Reading 0x1018 out of 87 compiled .rknn and comparing it with each one's
+    * own window count, taken from its 0x102c, the pair carries 0x0505 and
+    * 0x14000000 exactly when the window holds fewer rows than the layer has,
+    * in 86 of the 87. The exception, g_cal_k1, is a 1x1 whose window is 79 of
+    * 80 rows, one row short of not splitting at all.
+    *
+    * ROCKET_CBUF_STRIDE restores the stride keyed form.
     */
-   bool cbuf_derive = getenv("ROCKET_CBUF_DERIVE") != NULL;
-   bool split = cbuf_derive ? capped : (s != 2);
+   bool split = getenv("ROCKET_CBUF_STRIDE") ? (s != 2) : capped;
    /*
     * ROCKET_DW_SPLITVALS: take the split values for a DEPTHWISE layer too.
     *
@@ -745,11 +748,10 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     *
     * ROCKET_DW_NOSPLITVALS restores the stride key, and is the control.
     *
-    * ROCKET_CBUF_DERIVE fixes the same case by the vendor's own rule, keying
-    * both registers off whether the op fits in one row window rather than off
-    * the stride at all. That is the more general answer and it is measured to
-    * work here too, but it changes REGULAR convs as well and only one of them
-    * has been checked against it, so it stays a knob until the whole set has.
+    * That case is now also covered by the general rule above, which keys the
+    * pair off the window count for every layer. A depthwise at stride 2 splits,
+    * so it takes the split pair either way. This stays because a depthwise that
+    * does NOT split still wants it, which the general rule does not say.
     */
    bool dw_split = split || (dw && !getenv("ROCKET_DW_NOSPLITVALS"));
    R_CNA(0x1018, (dw_split ? 0x40000505 : 0x40000404) | (wnum > 0 ? 0x80000000 : 0));
