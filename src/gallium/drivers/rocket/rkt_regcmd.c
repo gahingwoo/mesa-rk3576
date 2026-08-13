@@ -579,7 +579,24 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
                       ? inw * ic / 64
                       : DIV_ROUND_UP(inw * DIV_ROUND_UP(ic, FEATURE_ATOMIC_SIZE),
                                      4);
-   unsigned wbpk = dw ? (k * k * ic / 8) : (ic * k * k * 2); /* weight bytes/kernel */
+   /*
+    * Weight bytes per kernel. The regular path stores ALIGN(ic, 32) * 2 bytes
+    * per output channel and tap, hence the 2. The RK3576 POINTWISE path stores
+    * ic bytes per output channel, one per input channel, so for it this is
+    * double what the buffer actually holds: 64 where there are 32, and 128
+    * where there are 64.
+    *
+    * That is an inconsistency between two places in this driver rather than a
+    * reading of the hardware, and it is the same factor at both channel counts,
+    * so it cannot by itself be what separates a working 32 from a failing 64.
+    * It may still be what makes the failure possible once there is more than
+    * one weight group to stride over.
+    *
+    * ROCKET_PW_WBPK=1 drops the doubling for a pointwise only.
+    */
+   bool pw1 = !dw && k == 1;
+   unsigned wbpk = dw ? (k * k * ic / 8)
+                      : (ic * k * k * (pw1 && getenv("ROCKET_PW_WBPK") ? 1 : 2));
    /* k_word tracks the kernel extent: per-byte = (k-1) (k=3 -> 0x0202, k=5 ->
     * 0x0404). Was hard-coded to the k=3 value, which mis-fetched weights for k=5. */
    unsigned k_word = (k >= 3) ? (((k - 1) << 8) | (k - 1)) : 0;
