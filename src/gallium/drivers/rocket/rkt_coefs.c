@@ -141,7 +141,7 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
    if (is_rk3576_firstconv)
       weights_size = weights_width * output_channels_real * 4 * 4;
    else if (is_rk3576_pointwise)
-      weights_size = input_channels_real * output_channels_real;
+      weights_size = input_channels_real * ALIGN(output_channels_real, 2);
    else
       weights_size = ww * wh * output_channels *
                      ALIGN(input_channels, WEIGHT_ATOMIC_SIZE) * 2;
@@ -355,7 +355,15 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
     */
    if (is_rk3576_pointwise) {
       unsigned ic_n = input_channels_real;
-      unsigned oc_n = output_channels_real;
+      /*
+       * Padded to a pair, because the CNA is told a whole number of output
+       * channel PAIRS and reads the weights for all of them. See the oc_pad
+       * comment in rkt_regcmd.c. The extra channel's weights stay zero: the
+       * CMAC computes it and the DPU, which is told the real count, never
+       * writes it.
+       */
+      unsigned oc_n = getenv("ROCKET_OC_ODD") ? output_channels_real
+                                              : ALIGN(output_channels_real, 2);
 
       /*
        * The vendor's 1x1 weight buffer is 32x32 tiles, tiled in BOTH axes:
@@ -423,7 +431,14 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
                    + ic % WEIGHT_ATOMIC_SIZE;
             }
 
-            weights_out[n] = weights_in[oc][0][0][ic] - 0x80;
+            /*
+             * oc_n can be one past the real count, to give the CNA the whole
+             * pair it reads. That channel has no weights of its own, and the
+             * weight tensor has none to read, so it stays at the zero point.
+             */
+            weights_out[n] = oc < output_channels_real
+                                ? weights_in[oc][0][0][ic] - 0x80
+                                : 0;
          }
 
       /*

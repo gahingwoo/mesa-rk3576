@@ -769,9 +769,25 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     */
    bool dw_split = split || (dw && !getenv("ROCKET_DW_NOSPLITVALS"));
    R_CNA(0x1018, (dw_split ? 0x40000505 : 0x40000404) | (wnum > 0 ? 0x80000000 : 0));
-   R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc * k * k));
+   /*
+    * The CNA counts output channels in PAIRS, so an odd count is rounded up
+    * here and only here. The vendor does exactly that: at 64 input and 41
+    * output channels it emits 2688 weight bytes, which is 64 by 42, and 41 in
+    * 0x1024, which is 42 channels less one, while CORE 0x3020, DPU 0x402c and
+    * RDMA 0x5014 all still carry 40, the real count less one.
+    *
+    * Board, round 138: with the operand alignment fixed, every EVEN output
+    * count is correct and every ODD one is wrong in its whole second weight
+    * tile, 33, 41 and 47 alike. rkt_fill_weights lays the buffer out to match.
+    *
+    * ROCKET_OC_ODD leaves the odd count alone, which is the control. An even
+    * count is unaffected either way.
+    */
+   unsigned oc_pad = getenv("ROCKET_OC_ODD") ? oc : ALIGN(oc, 2);
+
+   R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc_pad * k * k));
    R_CNA(0x1020, (dw ? oc : ic) * k * k);
-   R_CNA(0x1024, (k_word << 16) | (dw ? 1 : (oc - 1)));
+   R_CNA(0x1024, (k_word << 16) | (dw ? 1 : (oc_pad - 1)));
    R_CNA(0x1028, ((surf * stg_irows) << 16) | (ic - 1));
    R_CNA(0x102c, ((inw - 1) << 16) | (win_irows - 1));
    R_CNA(0x1030, (wbpk << 16) | (ow - 1));
