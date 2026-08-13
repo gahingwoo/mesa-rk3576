@@ -573,12 +573,26 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * today: 112 wide at 16, 32 and 64 channels, 96 wide at 16, 32 and 64, 44
     * wide at 128, and 7 wide at 1024.
     *
-    * ROCKET_SURF_TRUNC=1 restores the truncating form.
+    * ...and that is still not the whole rule; see rkt_entries_per_slice. A row
+    * whose last 64 byte unit would hold exactly three atomics is not packed at
+    * all and costs a whole unit per column, which rkt_task.c has always known
+    * and this file did not.
+    *
+    * That is exactly the population that fails: a pointwise at 48 input
+    * channels is 28 of 64 channels correct, at 33 it is 16 of 64, and both are
+    * three atomics per row. 64 channels is four atomics and 16 or 32 is one or
+    * two, and all of those come out identical under either form, which is why
+    * this survived until a 48 channel layer was run.
+    *
+    * ROCKET_SURF_TRUNC=1 restores the truncating form, ROCKET_SURF_DIV=1 the
+    * plain division that was the default until round 136.
     */
    unsigned surf = getenv("ROCKET_SURF_TRUNC")
                       ? inw * ic / 64
-                      : DIV_ROUND_UP(inw * DIV_ROUND_UP(ic, FEATURE_ATOMIC_SIZE),
-                                     4);
+                   : getenv("ROCKET_SURF_DIV")
+                      ? DIV_ROUND_UP(inw * DIV_ROUND_UP(ic, FEATURE_ATOMIC_SIZE),
+                                     4)
+                      : rkt_entries_per_slice(inw, ic);
    /*
     * Weight bytes per kernel. The regular path stores ALIGN(ic, 32) * 2 bytes
     * per output channel and tap, hence the 2. The RK3576 POINTWISE path stores

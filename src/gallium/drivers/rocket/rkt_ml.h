@@ -221,4 +221,35 @@ rkt_fc_width(unsigned input_width)
                         : input_width;
 }
 
+/*
+ * The 64 byte units one input row occupies in the CBUF, which is what the CNA
+ * carries in 0x103c, 0x1044 and the high half of 0x1028.
+ *
+ * A column costs DIV_ROUND_UP(ic, 16) feature atomics of 16 bytes, so four to
+ * a unit, EXCEPT that when the last unit of a column would hold exactly three
+ * atomics nothing is packed at all and the row costs a whole unit per column.
+ *
+ * rkt_task.c has always carried that same trailing-three rule, in units of the
+ * 128 byte CBUF entry it banks with, and this file used a plain division for
+ * the register instead. The two agree unless the atomic count is 3 modulo 4,
+ * that is unless the layer has 33 to 48 input channels, or 113 to 128, and so
+ * on.
+ *
+ * The vendor sides with the rule. Across 87 compiled .rknn it reproduces
+ * 0x103c wherever the geometry can be read back cleanly, while the division is
+ * wrong on every such layer: c_48 at 80 wide reads 80 against 60, pw48 at 56
+ * wide reads 56 against 42, dwbig_112 at 7 wide reads 14 against 13.
+ */
+static inline unsigned
+rkt_entries_per_slice(unsigned input_width, unsigned input_channels)
+{
+   const unsigned atomics_per_unit = 4;     /* 64 bytes of 16 byte atomics */
+   unsigned total = DIV_ROUND_UP(input_channels, FEATURE_ATOMIC_SIZE);
+   unsigned last = total % atomics_per_unit;
+
+   return (total / atomics_per_unit) * input_width
+          + (last == 3 ? input_width
+                       : DIV_ROUND_UP(last * input_width, atomics_per_unit));
+}
+
 #endif /* RKT_ML_H */
