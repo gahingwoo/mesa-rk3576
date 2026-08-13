@@ -1226,8 +1226,10 @@ biases_done:
                 * so the weight scale is the content; the requant multiplier is
                 * kept behind ROCKET_SCALE_MUL for comparison. */
                bool raw = getenv("ROCKET_SCALE_MUL") == NULL;
-               for (unsigned oc = 0; oc < output_channels; oc++) {
-                  float w = wsc ? wsc[oc] : wt_sc;
+               unsigned sc_n = rkt_scale_table_bytes(output_channels) / 2;
+               for (unsigned oc = 0; oc < sc_n; oc++) {
+                  unsigned src = MIN2(oc, output_channels - 1);
+                  float w = wsc ? wsc[src] : wt_sc;
                   sc16[oc] = _mesa_float_to_half(raw ? w
                                                      : in_sc * w / out_sc);
                }
@@ -1262,8 +1264,9 @@ biases_done:
                    * configuration accepts. ROCKET_OP2 overrides it.
                    */
                   const char *o2 = getenv("ROCKET_OP2");
-                  uint32_t *op2 = (uint32_t *)(b8 + table_bytes +
-                                               output_channels * 2);
+                  uint32_t *op2 =
+                     (uint32_t *)(b8 + table_bytes +
+                                  rkt_scale_table_bytes(output_channels));
                   op2[0] = o2 ? (uint32_t)strtoul(o2, NULL, 0) : 0x1004;
                }
             }

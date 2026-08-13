@@ -1084,7 +1084,8 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
        * of repeating the regular conv's arithmetic here.
        */
       R_RDMA(0x5024, bias_addr + rkt_coef_table_bytes(dw, oc) +
-                     (getenv("ROCKET_SCALE_OFF") ? 0 : oc * 2));
+                     (getenv("ROCKET_SCALE_OFF") ? 0
+                                                 : rkt_scale_table_bytes(oc)));
    }
    R_RDMA(0x5028, 0x00000000);
    R_RDMA(0x502c, 0x00000000);

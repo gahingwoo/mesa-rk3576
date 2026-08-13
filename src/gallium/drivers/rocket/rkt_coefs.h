@@ -55,4 +55,31 @@ rkt_coef_table_bytes(bool depthwise, unsigned output_channels)
    return groups * 2 * 48;
 }
 
+/*
+ * Bytes the fp16 per-channel scale table occupies, which is what separates the
+ * record table from the second operand the DPU_RDMA is pointed at.
+ *
+ * One entry per output channel, PADDED TO A WHOLE GROUP OF EIGHT. The padding
+ * is the point: the record table in front is always a multiple of 64 bytes, so
+ * an unpadded table puts the second operand at a 16 byte boundary only when the
+ * channel count happens to be a multiple of 8, and at an odd address when it is
+ * odd.
+ *
+ * Board, round 136 and again in 137, with 64 input channels at 56 wide: 40 and
+ * 64 output channels compute and 33, 34, 36, 41 and 47 are EMPTY convolutions,
+ * every channel at the output zero point. Those are exactly the counts whose
+ * unpadded table leaves the operand unaligned. MobileNet's last operator has
+ * 1001 output channels, and its output is empty too.
+ *
+ * ROCKET_SCALE_NOPAD restores the unpadded form, which is the control.
+ */
+static inline unsigned
+rkt_scale_table_bytes(unsigned output_channels)
+{
+   if (getenv("ROCKET_SCALE_NOPAD"))
+      return output_channels * 2;
+
+   return ALIGN(output_channels, 8) * 2;
+}
+
 #endif /* RKT_COEFS_H */
