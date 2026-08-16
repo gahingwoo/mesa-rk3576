@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
 
@@ -8,9 +9,16 @@
 
 #include "drm-uapi/rocket_accel.h"
 
+#include <dirent.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+
 #include <xf86drm.h>
 #include "util/os_mman.h"
 #include "util/ralloc.h"
+#include "util/log.h"
+#include "util/macros.h"
 #include "util/u_inlines.h"
 #include "util/u_surface.h"
 #include "util/u_transfer.h"
@@ -204,6 +212,72 @@ rkt_screen_get_fd(struct pipe_screen *pscreen)
    return rkt_screen(pscreen)->fd;
 }
 
+/*
+ * Which NPU is behind this DRM device. The rocket uAPI carries no parameter
+ * query, so the SoC has to be read from the device tree through sysfs.
+ *
+ * The accel node cannot lead us there. Its parent is the synthetic platform
+ * device the driver creates to aggregate the cores, and the cores that carry
+ * the OF nodes are siblings of it rather than ancestors:
+ *
+ *   /sys/dev/char/261:0 -> /sys/devices/platform/rknn/accel/accel0
+ *   /sys/bus/platform/devices/27700000.npu/of_node/compatible
+ *       = rockchip,rk3576-rknn-core
+ *
+ * So walk the platform bus for a core instead. There is one NPU per SoC, so
+ * the first core that names one is the answer. This deserves to be a parameter
+ * on the uAPI rather than sysfs archaeology, and it should become one.
+ */
+static enum rkt_soc
+rkt_soc_from_compatible(const char *blob, size_t len)
+{
+   /* compatible is a list of NUL separated strings, so scan the whole blob. */
+   for (size_t i = 0; i < len; i++) {
+      if (!strncmp(blob + i, "rk3576", 6))
+         return RKT_SOC_RK3576;
+      if (!strncmp(blob + i, "rk3588", 6) || !strncmp(blob + i, "rk3568", 6))
+         return RKT_SOC_RK3588;
+   }
+
+   return RKT_SOC_UNKNOWN;
+}
+
+static enum rkt_soc
+rkt_detect_soc(void)
+{
+   static const char *dir_path = "/sys/bus/platform/devices";
+   enum rkt_soc soc = RKT_SOC_UNKNOWN;
+   struct dirent *entry;
+   DIR *dir;
+
+   dir = opendir(dir_path);
+   if (!dir)
+      return RKT_SOC_UNKNOWN;
+
+   while (soc == RKT_SOC_UNKNOWN && (entry = readdir(dir))) {
+      char path[PATH_MAX], blob[512];
+      FILE *f;
+      size_t n;
+
+      snprintf(path, sizeof(path), "%s/%s/of_node/compatible", dir_path,
+               entry->d_name);
+      f = fopen(path, "r");
+      if (!f)
+         continue;
+
+      n = fread(blob, 1, sizeof(blob) - 1, f);
+      fclose(f);
+      blob[n] = '\0';
+
+      if (memmem(blob, n, "rknn", 4))
+         soc = rkt_soc_from_compatible(blob, n);
+   }
+
+   closedir(dir);
+
+   return soc;
+}
+
 struct pipe_screen *
 rkt_screen_create(int fd,
                   const struct pipe_screen_config *config,
@@ -221,6 +295,36 @@ rkt_screen_create(int fd,
    rocket_debug = debug_get_option_rocket_debug();
 
    rkt_screen->fd = fd;
+   rkt_screen->soc = rkt_detect_soc();
+
+   /*
+    * Refusing here is the point. Guessing produced a driver that encoded an
+    * RK3576 as if it were an RK3588: the register stream was wrong, the
+    * coefficient buffer was the wrong shape, and the hardware read addresses
+    * that were not addresses. A screen that will not open is a message; a
+    * screen that opens on the wrong assumption is an IOMMU fault storm.
+    */
+   if (rkt_screen->soc == RKT_SOC_UNKNOWN) {
+      mesa_loge("rocket: cannot tell which NPU this is, no OF compatible "
+                "found for the device behind the accel node");
+      ralloc_free(rkt_screen);
+      return NULL;
+   }
+
+   mesa_logi("rocket: %s",
+             rkt_screen->soc == RKT_SOC_RK3576 ? "RK3576" : "RK3588");
+
+   if (rkt_screen->soc == RKT_SOC_RK3576) {
+      /* 16 banks of 64 KiB, 512 entries of 128 bytes each. */
+      rkt_screen->cbuf_banks = 16;
+      rkt_screen->cbuf_entries_per_bank = 512;
+      rkt_screen->cbuf_bank_size = 65536;
+   } else {
+      /* 12 banks of 32 KiB, 256 entries of 128 bytes each. */
+      rkt_screen->cbuf_banks = 12;
+      rkt_screen->cbuf_entries_per_bank = 256;
+      rkt_screen->cbuf_bank_size = 32768;
+   }
 
    screen->get_screen_fd = rkt_screen_get_fd;
    screen->destroy = rkt_destroy_screen;

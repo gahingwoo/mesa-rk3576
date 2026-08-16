@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
 
@@ -29,11 +30,31 @@ extern int rocket_debug;
                    ##__VA_ARGS__);                    \
    } while (0)
 
+/*
+ * The NPUs rocket drives are NVDLA derivatives that differ in their register
+ * map and in the size of the convolution buffer, so the SoC has to be known
+ * before any register is encoded. It is detected once at screen creation and
+ * every SoC dependent decision reads screen->soc, which keeps one binary
+ * working on both.
+ */
+enum rkt_soc {
+   RKT_SOC_UNKNOWN = 0,
+   RKT_SOC_RK3588,
+   RKT_SOC_RK3576,
+};
+
 struct rkt_screen {
    struct pipe_screen pscreen;
 
    int fd;
    struct renderonly *ro;
+
+   enum rkt_soc soc;
+
+   /* Convolution buffer geometry, which the task split works against. */
+   unsigned cbuf_banks;
+   unsigned cbuf_entries_per_bank;
+   unsigned cbuf_bank_size;
 };
 
 static inline struct rkt_screen *
