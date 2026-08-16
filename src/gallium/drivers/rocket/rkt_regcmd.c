@@ -1039,8 +1039,31 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    uint32_t dw_ow = 0x00013033 |
                     ((uint32_t)((DIV_ROUND_UP(oc, 16) - 1) & 3) << 8);
 
+   /*
+    * ⚠ AND THE oc % 32 FORM WAS FITTED ON MULTIPLES OF 16 ONLY, which is every
+    * count the vendor sweep covered. It is the atomic count's parity that the
+    * bit follows, and the two agree on all ten fitted points:
+    *
+    *     DIV_ROUND_UP(oc, 16) even  ->  0x80011111
+    *
+    * They disagree only where oc is neither a multiple of 32 nor of 16, and the
+    * board says the parity form is the right one there. pw64x56w56 has oc 56,
+    * DIV_ROUND_UP(56,16) = 4, and it is the one shape that times out under the
+    * modulo form. charsiu, which computes 56 output channels over 3136 rows
+    * correctly, emits 0x80011111 unconditionally, and with Mesa's geometry
+    * reshaped to match charsiu's exactly, the two streams differ in this ONE
+    * register and nothing else but addresses and the requant triple.
+    *
+    * Verified offline that the two forms are identical at 16, 32, 48, 64, 80,
+    * 96, 112, 128, 144 and 160, so nothing the vendor sweep measured moves, and
+    * on this board only oc 56 changes: 41, 64 and 128 all keep their value.
+    *
+    * ROCKET_DPU4050_MOD32 restores the modulo form.
+    */
    R_DPU(0x4050, dw ? rkt_env_u32("ROCKET_DW_OW_CFG", dw_ow)
-                    : (getenv("ROCKET_DPU4050_CONST") || (oc % 32) == 0
+                    : (getenv("ROCKET_DPU4050_CONST")
+                       || (getenv("ROCKET_DPU4050_MOD32") ? (oc % 32) == 0
+                                                          : (DIV_ROUND_UP(oc, FEATURE_ATOMIC_SIZE) & 1) == 0)
                           ? 0x80011111 : 0x80011011));
    /*
     * BS_CFG (0x4040): the RK3576 emitter never set this, so BS_RELU_BYPASS (bit 6)
