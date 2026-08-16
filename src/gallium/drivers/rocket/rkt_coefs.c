@@ -12,6 +12,27 @@
 #include "rkt_coefs.h"
 #include "rkt_ml.h"
 
+/*
+ * The input channel count a pointwise weight buffer is laid out against. See
+ * the long comment at the packing loop: the CNA is told a byte count derived
+ * from ALIGN(ic, FEATURE_ATOMIC_SIZE), so the buffer has to be that wide too.
+ */
+static inline unsigned rkt_pw_ic_padded(unsigned ic_real)
+{
+   if (getenv("ROCKET_PW_NO_ICPAD"))
+      return ic_real;
+   /*
+    * The unit is the FEATURE atom, 16, because that is where charsiu measured
+    * the boundary: every K that is a multiple of 16 is byte exact and every one
+    * that is not is wrong, 40 included. The weight TILE is 32, and
+    * ROCKET_PW_ICPAD32 rounds to that instead, which is the control for whether
+    * the unit is the atom or the tile.
+    */
+   if (getenv("ROCKET_PW_ICPAD32"))
+      return ALIGN(ic_real, WEIGHT_ATOMIC_SIZE);
+   return ALIGN(ic_real, FEATURE_ATOMIC_SIZE);
+}
+
 struct pipe_resource *
 rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
                  const struct pipe_ml_operation *poperation)
@@ -141,7 +162,14 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
    if (is_rk3576_firstconv)
       weights_size = weights_width * output_channels_real * 4 * 4;
    else if (is_rk3576_pointwise)
-      weights_size = input_channels_real * ALIGN(output_channels_real, 2);
+      /*
+       * PADDED TO THE FEATURE ATOM, not cut at the real channel count. The CNA
+       * is already told a byte count computed from task->input_channels, which
+       * is ALIGN(ic, FEATURE_ATOMIC_SIZE), so a buffer sized at the real ic is
+       * SHORTER than what the hardware reads. See the ic_pad comment below.
+       */
+      weights_size = rkt_pw_ic_padded(input_channels_real) *
+                     ALIGN(output_channels_real, 2);
    else
       weights_size = ww * wh * output_channels *
                      ALIGN(input_channels, WEIGHT_ATOMIC_SIZE) * 2;
@@ -354,7 +382,37 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
     * different order, which the CMAC can't consume on a 1x1 layer.
     */
    if (is_rk3576_pointwise) {
-      unsigned ic_n = input_channels_real;
+      /*
+       * THE INPUT CHANNEL COUNT IS PADDED TO THE FEATURE ATOM.
+       *
+       * Measured on charsiu, which drives this same hardware through rocket
+       * with its own register streams and whose int8 matmul is byte exact. A
+       * matmul is a 1x1 convolution, so its K is this ic. Sweeping K at N = 64,
+       * round 195:
+       *
+       *   K    16  31  32  33  40  48  63  64  65  96
+       *        64  28  63  38  25  64  21  64  39  64    of 64 byte exact
+       *
+       * Byte exact exactly when K is a multiple of 16, which is
+       * FEATURE_ATOMIC_SIZE. 40 is a multiple of 8 and fails, 48 is a multiple
+       * of 16 and passes, so the boundary is neither 8 nor 32.
+       *
+       * The two halves of the packing disagreed about it. The INPUT side pads:
+       * task->input_channels is ALIGN(MAX2(ic, 16), 16) and the CNA's weight
+       * byte count is computed from it. The WEIGHT side cut the last ic group
+       * short at the real count, so every group after the first began where the
+       * hardware was not reading, and the buffer was shorter than the count the
+       * CNA had been given.
+       *
+       * Padding costs nothing arithmetically: the padded weights sit at the
+       * zero point and meet padded inputs at theirs. charsiu round 196 took
+       * K = 31, 33, 40, 63 and 65 from 30, 37, 25, 21 and 43 of 64 to 64 of 64
+       * with exactly this change, and left 16, 32, 48, 64, 96 and 512 byte
+       * identical.
+       *
+       * ROCKET_PW_NO_ICPAD restores the cut-short form.
+       */
+      unsigned ic_n = rkt_pw_ic_padded(input_channels_real);
       /*
        * Padded to a pair, because the CNA is told a whole number of output
        * channel PAIRS and reads the weights for all of them. See the oc_pad
@@ -436,7 +494,13 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
              * pair it reads. That channel has no weights of its own, and the
              * weight tensor has none to read, so it stays at the zero point.
              */
-            weights_out[n] = oc < output_channels_real
+            /*
+             * oc_n can be one past the real count and ic_n can be up to
+             * fifteen past it. Neither has weights of its own in the tensor,
+             * and both stay at the zero point.
+             */
+            weights_out[n] = (oc < output_channels_real &&
+                              ic < input_channels_real)
                                 ? weights_in[oc][0][0][ic] - 0x80
                                 : 0;
          }
@@ -614,6 +678,35 @@ calculate_weight_sum(const struct pipe_ml_operation *poperation, unsigned oc,
          for (unsigned y = 0; y < weights_height; y++)
             for (unsigned ic = 0; ic < input_channels; ic++)
                sum += weights[oc][x][y][ic] - weight_zero_point;
+      /*
+       * THE PADDED INPUT CHANNELS ARE IN THE HARDWARE'S SUM, so they have to
+       * be in this one.
+       *
+       * Since round 197 the pointwise weight buffer is laid out to
+       * ALIGN(ic, FEATURE_ATOMIC_SIZE) and since round 202 the CNA is told
+       * that count, so the hardware accumulates over the padded channels too.
+       * Their weights are written as biased zero, which is w_q = 0x80, so each
+       * one contributes (0x80 - weight_zero_point) to sum(w_q - wt_zp) and
+       * this loop, which walks the real channels only, missed all of them.
+       *
+       * A[oc] = bias - (in_zp - 0x80) * sw, so a short sw lands as a constant
+       * offset on every pixel of the channel. Round 202 left pw33x64w56 at
+       * slope 0.9997 with the offset collapsed to -35.3..-30.3, standard
+       * deviation 0.85, which is the shape of exactly one missing constant.
+       *
+       * A shape whose ic is already a multiple of the atom pads by nothing and
+       * this term is zero, which is what makes pw64x41w56 and conv2d-cal the
+       * control.
+       *
+       * ROCKET_NO_ICPAD_SUM drops the term.
+       */
+      if (weights_width == 1 && weights_height == 1 &&
+          !getenv("ROCKET_NO_ICPAD_SUM")) {
+         unsigned padded = rkt_pw_ic_padded(input_channels);
+
+         sum += (int32_t)(padded - input_channels) *
+                ((int32_t)0x80 - (int32_t)weight_zero_point);
+      }
    }
    return sum;
 }

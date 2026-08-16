@@ -514,6 +514,36 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * a 32-channel depthwise layer.
     */
    unsigned ic = task->input_channels_real;
+   /*
+    * THE INPUT CHANNEL COUNT THE CNA IS TOLD, padded to the feature atom.
+    *
+    * Read off charsiu, which drives this hardware through rocket with its own
+    * streams and computes pw33x64w56's exact arithmetic, M = 3136 K = 33
+    * N = 64, to 200344 of 200704 bytes. Sweeping its K offline shows seven
+    * registers tracking the input channel count, and K = 33 and K = 48 emit
+    * IDENTICAL values in all of them. Against Mesa's own dumped stream for the
+    * failing shape:
+    *
+    *   reg      charsiu (computes)   Mesa (does not)
+    *   0x101c   0xc00 = 48 * 64      0x840 = 33 * 64
+    *   0x1020   0x30  = 48          0x21  = 33
+    *   0x1028   low 0x2f = 47       low 0x20 = 32
+    *   0x1030   high 0x60 = 2 * 48  high 0x42 = 2 * 33
+    *   0x107c   0x2f  = 47          0x20  = 32
+    *
+    * rkt_task.c already pads task->input_channels to ALIGN(MAX2(ic, 16), 16)
+    * and rkt_fill_weights lays the buffer out to that width since round 197,
+    * so these five were the last place still counting the real channels. Round
+    * 196 made exactly this change in charsiu and took K = 31, 33, 40, 63 and 65
+    * from 30, 37, 25, 21 and 43 of 64 to 64 of 64.
+    *
+    * A shape whose ic is already a multiple of 16 is unaffected, which is why
+    * pw64x41w56 and conv2d-cal are the control.
+    *
+    * ROCKET_NO_ICPAD_REGS restores the real count in these five.
+    */
+   unsigned ic_pad = getenv("ROCKET_NO_ICPAD_REGS")
+                        ? ic : ALIGN(ic, FEATURE_ATOMIC_SIZE);
    unsigned oc = task->output_channels_real;
    /*
     * ROCKET_OC_OUT_ADD: what the OUTPUT side is told the channel count is.
@@ -610,7 +640,8 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     */
    bool pw1 = !dw && k == 1;
    unsigned wbpk = dw ? (k * k * ic / 8)
-                      : (ic * k * k * (pw1 && getenv("ROCKET_PW_WBPK") ? 1 : 2));
+                      : (ic_pad * k * k *
+                         (pw1 && getenv("ROCKET_PW_WBPK") ? 1 : 2));
    /* k_word tracks the kernel extent: per-byte = (k-1) (k=3 -> 0x0202, k=5 ->
     * 0x0404). Was hard-coded to the k=3 value, which mis-fetched weights for k=5. */
    unsigned k_word = (k >= 3) ? (((k - 1) << 8) | (k - 1)) : 0;
@@ -785,10 +816,10 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     */
    unsigned oc_pad = getenv("ROCKET_OC_ODD") ? oc : ALIGN(oc, 2);
 
-   R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic * oc_pad * k * k));
-   R_CNA(0x1020, (dw ? oc : ic) * k * k);
+   R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic_pad * oc_pad * k * k));
+   R_CNA(0x1020, (dw ? oc : ic_pad) * k * k);
    R_CNA(0x1024, (k_word << 16) | (dw ? 1 : (oc_pad - 1)));
-   R_CNA(0x1028, ((surf * stg_irows) << 16) | (ic - 1));
+   R_CNA(0x1028, ((surf * stg_irows) << 16) | (ic_pad - 1));
    R_CNA(0x102c, ((inw - 1) << 16) | (win_irows - 1));
    R_CNA(0x1030, (wbpk << 16) | (ow - 1));
    R_CNA(0x1034, ow * win_orows - 1);
@@ -827,7 +858,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x1070, 0x00000000);
    R_CNA(0x1074, 0x00000000);
    R_CNA(0x1078, ((inw - 1) << 16) | (stg_irows - 1));
-   R_CNA(0x107c, ic - 1);
+   R_CNA(0x107c, ic_pad - 1);
    /* stride-2: depthwise (conv0) uses 0x00000101; a normal conv needs the
     * 0x0202 SURF_STRIDE high field (vendor capture of this k=5 s=2 conv). */
    /* The non-capped (ROCKET_NO_DW_TILE) single-task dw value 0x01010101 is a
