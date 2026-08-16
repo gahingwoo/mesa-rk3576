@@ -168,8 +168,12 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
        * is ALIGN(ic, FEATURE_ATOMIC_SIZE), so a buffer sized at the real ic is
        * SHORTER than what the hardware reads. See the ic_pad comment below.
        */
+      /* both counts round to what the CNA is told: ic to the feature atom
+       * since round 197, oc likewise since round 214 */
       weights_size = rkt_pw_ic_padded(input_channels_real) *
-                     ALIGN(output_channels_real, 2);
+                     (getenv("ROCKET_OC_PAIR")
+                         ? ALIGN(output_channels_real, 2)
+                         : ALIGN(output_channels_real, FEATURE_ATOMIC_SIZE));
    else
       weights_size = ww * wh * output_channels *
                      ALIGN(input_channels, WEIGHT_ATOMIC_SIZE) * 2;
@@ -420,8 +424,14 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
        * CMAC computes it and the DPU, which is told the real count, never
        * writes it.
        */
-      unsigned oc_n = getenv("ROCKET_OC_ODD") ? output_channels_real
-                                              : ALIGN(output_channels_real, 2);
+      /* rounds to the feature atom since round 214; see the oc_pad comment in
+       * rkt_regcmd.c. The buffer has to be as wide as the count the CNA is
+       * given, exactly as the ic side had to be. */
+      unsigned oc_n = getenv("ROCKET_OC_ODD")
+                         ? output_channels_real
+                         : getenv("ROCKET_OC_PAIR")
+                              ? ALIGN(output_channels_real, 2)
+                              : ALIGN(output_channels_real, FEATURE_ATOMIC_SIZE);
 
       /*
        * The vendor's 1x1 weight buffer is 32x32 tiles, tiled in BOTH axes:

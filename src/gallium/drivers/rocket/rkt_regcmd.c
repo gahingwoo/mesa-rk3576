@@ -814,7 +814,36 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * ROCKET_OC_ODD leaves the odd count alone, which is the control. An even
     * count is unaffected either way.
     */
-   unsigned oc_pad = getenv("ROCKET_OC_ODD") ? oc : ALIGN(oc, 2);
+   /*
+    * ROUND 214: THE OUTPUT COUNT ROUNDS TO THE FEATURE ATOM, not to a pair.
+    *
+    * The whole chain from round 197 to 204 was the INPUT count needing to be a
+    * multiple of 16 rather than of anything smaller. The output side has only
+    * ever been rounded to 2, and the three pointwise shapes on this board line
+    * up with that:
+    *
+    *   33 in, 64 out   correct     oc_pad 64
+    *   64 in, 41 out   correct     oc_pad 42
+    *   64 in, 56 out   TIMES OUT   oc_pad 56
+    *
+    * Round 213 ruled the input CBUF budget out: pw64x56w56 times out at every
+    * budget from the default down to 512 and at row windows of 28 and 14, and
+    * gets WORSE rather than better, while pw64x41w56 stays correct at all of
+    * them. Round 212 ruled the hardware out: charsiu computes 56 output
+    * channels over 3136 rows. Round 211 ruled the stream out: the two dumps
+    * differ only in values carrying the output count.
+    *
+    * This changes how many weights the CNA is told to read; the real output
+    * count still goes to CORE 0x3020, DPU 0x402c and RDMA 0x5014, so no extra
+    * channel is written out. A shape whose oc is already a multiple of 16 is
+    * unaffected.
+    *
+    * ROCKET_OC_PAIR restores the pair rounding, ROCKET_OC_ODD leaves an odd
+    * count alone as before.
+    */
+   unsigned oc_pad = getenv("ROCKET_OC_ODD")  ? oc
+                     : getenv("ROCKET_OC_PAIR") ? ALIGN(oc, 2)
+                                                : ALIGN(oc, FEATURE_ATOMIC_SIZE);
 
    R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic_pad * oc_pad * k * k));
    R_CNA(0x1020, (dw ? oc : ic_pad) * k * k);
