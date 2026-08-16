@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
 
@@ -95,6 +96,125 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
    return rsc;
 }
 
+/*
+ * The sum of a channel's weights with the weight zero point removed, which the
+ * addend below needs to cancel the input zero point out of the accumulator.
+ */
+static int32_t
+calculate_weight_sum(const struct pipe_ml_operation *poperation, unsigned oc,
+                     void *map)
+{
+   unsigned input_channels = poperation->input_tensors[0]->dims[3];
+   unsigned weights_width = poperation->conv.weight_tensor->dims[1];
+   unsigned weights_height = poperation->conv.weight_tensor->dims[2];
+   unsigned weight_zero_point = poperation->conv.weight_tensor->zero_point;
+   uint8_t(*weights)[weights_width][weights_height][input_channels] = map;
+   int32_t sum = 0;
+
+   for (unsigned x = 0; x < weights_width; x++)
+      for (unsigned y = 0; y < weights_height; y++)
+         for (unsigned ic = 0; ic < input_channels; ic++)
+            sum += weights[oc][x][y][ic] - weight_zero_point;
+
+   return sum;
+}
+
+/*
+ * RK3576 does not take a flat array of biases. Each output channel gets three
+ * fields in a record shared by eight channels.
+ *
+ *   A, int32   the accumulator addend. The convolution multiplies raw uint8
+ *              operands, so the input zero point has to be taken back out, and
+ *              the hardware sees an input biased by 0x80 rather than by the
+ *              tensor's own zero point.
+ *   B, int16   what the datapath subtracts from each weight, which is the same
+ *              0x80 bias seen from the weight side.
+ *   C, int16   the per channel requantisation multiplier, 16 for a per tensor
+ *              quantised tensor and scaled by the channel's share of the
+ *              largest scale for a per axis one.
+ *
+ * The second SDP operand is read from just past the table, so the buffer is
+ * allocated larger than the table and the remainder left zeroed.
+ */
+static struct pipe_resource *
+rkt_fill_biases_rk3576(struct rkt_ml_subgraph *subgraph,
+                       const struct pipe_ml_operation *poperation,
+                       int32_t *biases_in, void *weights)
+{
+   struct pipe_context *pcontext = subgraph->base.context;
+   unsigned output_channels = poperation->output_tensors[0]->dims[3];
+   unsigned weight_zero_point = poperation->conv.weight_tensor->zero_point;
+   int32_t input_zero_point = poperation->input_tensors[0]->zero_point;
+   const float *scales = poperation->conv.weight_tensor->scales;
+   unsigned table_bytes = rkt_coef_table_bytes(output_channels);
+   unsigned weight_elems = poperation->conv.weight_tensor->dims[0] *
+                           poperation->conv.weight_tensor->dims[1] *
+                           poperation->conv.weight_tensor->dims[2] *
+                           poperation->conv.weight_tensor->dims[3];
+   struct pipe_transfer *transfer;
+   struct pipe_resource *rsc;
+   float largest_scale = 1.0f;
+   uint8_t *table;
+
+   rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT,
+                            table_bytes + weight_elems * sizeof(float));
+   table = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer);
+   memset(table, 0, table_bytes + weight_elems * sizeof(float));
+
+   if (scales) {
+      largest_scale = scales[0];
+      for (unsigned oc = 1; oc < output_channels; oc++)
+         largest_scale = MAX2(largest_scale, scales[oc]);
+   }
+
+   for (unsigned oc = 0; oc < output_channels; oc++) {
+      unsigned record = oc / RKT_COEF_CHANNELS_PER_RECORD;
+      unsigned slot = oc % RKT_COEF_CHANNELS_PER_RECORD;
+      uint8_t *base = table + record * RKT_COEF_RECORD_SIZE;
+      int32_t weight_sum = calculate_weight_sum(poperation, oc, weights);
+      float relative = scales ? scales[oc] / largest_scale : 1.0f;
+
+      *(int32_t *)(base + slot * 4) =
+         biases_in[oc] - (input_zero_point - 0x80) * weight_sum;
+      *(int16_t *)(base + 32 + slot * 2) = 0x80 - (int16_t)weight_zero_point;
+      *(int16_t *)(base + 48 + slot * 2) = (int16_t)(16.0f * relative + 0.5f);
+   }
+
+   /*
+    * A record is shared by eight channels and the hardware reads all eight, so
+    * a trailing partial record is filled with the last real channel rather than
+    * left at zero, whose multiplier of zero would be a divide by nothing.
+    */
+   if (output_channels % RKT_COEF_CHANNELS_PER_RECORD) {
+      unsigned last = output_channels - 1;
+      uint8_t *from = table + (last / RKT_COEF_CHANNELS_PER_RECORD) *
+                                 RKT_COEF_RECORD_SIZE;
+      unsigned from_slot = last % RKT_COEF_CHANNELS_PER_RECORD;
+
+      for (unsigned oc = output_channels;
+           oc < ALIGN(output_channels, RKT_COEF_CHANNELS_PER_RECORD); oc++) {
+         uint8_t *to = table + (oc / RKT_COEF_CHANNELS_PER_RECORD) *
+                                  RKT_COEF_RECORD_SIZE;
+         unsigned slot = oc % RKT_COEF_CHANNELS_PER_RECORD;
+
+         *(int32_t *)(to + slot * 4) = *(int32_t *)(from + from_slot * 4);
+         *(int16_t *)(to + 32 + slot * 2) =
+            *(int16_t *)(from + 32 + from_slot * 2);
+         *(int16_t *)(to + 48 + slot * 2) =
+            *(int16_t *)(from + 48 + from_slot * 2);
+      }
+   }
+
+   if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
+      static int task = 0;
+      rkt_dump_buffer(table, "biases", 0, task++, 0, table_bytes);
+   }
+
+   pipe_buffer_unmap(pcontext, transfer);
+
+   return rsc;
+}
+
 static int32_t
 calculate_bias_correction(struct rkt_ml_subgraph *subgraph,
                           const struct pipe_ml_operation *poperation,
@@ -146,6 +266,14 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                       PIPE_MAP_READ, &transfer_weights);
    struct pipe_resource *rsc;
    uint32_t *biases;
+
+   if (rkt_screen(pcontext->screen)->soc == RKT_SOC_RK3576) {
+      rsc = rkt_fill_biases_rk3576(subgraph, poperation, biases_in, weights);
+      *truncate_bits = 0;
+      pipe_buffer_unmap(pcontext, transfer_weights);
+      pipe_buffer_unmap(pcontext, transfer_in);
+      return rsc;
+   }
 
    rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT,
                             output_channels * sizeof(uint32_t));
