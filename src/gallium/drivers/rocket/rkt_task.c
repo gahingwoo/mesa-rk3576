@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "rkt_task.h"
@@ -136,6 +137,18 @@ fill_task(struct rkt_ml_subgraph *subgraph,
       if (rw && operation->input_width * operation->input_height % rw == 0) {
          unsigned total = operation->input_width * operation->input_height;
 
+         /*
+          * ⚠ IT SAYS SO OUT LOUD, because round 215 could not tell from the
+          * log whether this had run at all. A 1x1 convolution's output surface
+          * is laid out the same whether it is called 56x56 or 3136x1, so the
+          * ANSWER is identical either way and cannot distinguish "the reshape
+          * did nothing" from "the reshape worked". A knob has to be shown to
+          * change something before its result means anything.
+          */
+         fprintf(stderr,
+                 "rocket: PW_RESHAPE %ux%u -> %ux%u\n",
+                 operation->input_width, operation->input_height,
+                 rw, total / rw);
          task->input_width = rw;
          operation->input_width = rw;
          operation->input_height = total / rw;
