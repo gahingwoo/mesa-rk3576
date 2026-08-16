@@ -75,10 +75,10 @@ calc_explicit_padding(const struct rkt_operation *operation,
          MAX2((operation->output_height - 1) * operation->stride +
                  operation->weights_height - operation->input_height,
               0);
-      *pad_left = pad_along_height / 2;
-      *pad_right = pad_along_height - *pad_left;
-      *pad_top = pad_along_width / 2;
-      *pad_bottom = pad_along_width - *pad_top;
+      *pad_left = pad_along_width / 2;
+      *pad_right = pad_along_width - *pad_left;
+      *pad_top = pad_along_height / 2;
+      *pad_bottom = pad_along_height - *pad_top;
    } else {
       *pad_left = 0;
       *pad_right = 0;
