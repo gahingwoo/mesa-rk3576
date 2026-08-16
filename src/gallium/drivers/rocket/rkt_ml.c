@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
 #include "pipe/p_state.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
@@ -1006,6 +1007,22 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
    submit.job_struct_size = sizeof(struct drm_rocket_job);
    submit.jobs = (uint64_t)util_dynarray_begin(&jobs);
    submit.job_count = util_dynarray_num_elements(&jobs, struct drm_rocket_job);
+
+   /*
+    * ROCKET_JOB_STATS=1 prints how the graph was cut up, because the shape of
+    * that cut is not observable from a correct result. Round 221 ran MobileNet
+    * with and without ROCKET_WHOLE_GRAPH and got byte identical answers, which
+    * is equally consistent with the whole graph path running and with it never
+    * engaging at all. A count distinguishes them.
+    */
+   if (getenv("ROCKET_JOB_STATS")) {
+      unsigned tasks = 0;
+      util_dynarray_foreach (&jobs, struct drm_rocket_job, j)
+         tasks += j->task_count;
+      fprintf(stderr, "rocket: submit %u job%s, %u task%s, whole_graph=%s\n",
+              submit.job_count, submit.job_count == 1 ? "" : "s", tasks,
+              tasks == 1 ? "" : "s", subgraph->graph_regcmd ? "yes" : "no");
+   }
 
    ret = drmIoctl(screen->fd, DRM_IOCTL_ROCKET_SUBMIT, &submit);
    assert(ret == 0);
