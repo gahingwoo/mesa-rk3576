@@ -1,8 +1,10 @@
 /*
  * Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
 
+#include "rkt_coefs.h"
 #include "rkt_regcmd.h"
 #include "rkt_ml.h"
 #include "rkt_registers.h"
@@ -531,11 +533,277 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
             PC_OPERATION_ENABLE_RESERVED_0(14) | PC_OPERATION_ENABLE_OP_EN(1));
 }
 
+
+/*
+ * The RK3576 register map is not the RK3588 one at the same offsets, so this
+ * SoC gets its own encoder rather than a set of conditionals inside the
+ * existing one. It covers a regular convolution over uint8 operands, which is
+ * one task per operation. Depthwise convolutions, pointwise ones and the row
+ * windowing the wider layers need are separate work.
+ *
+ * Four units are programmed. CNA reads the input surface and the weights into
+ * the convolution buffer, CORE runs the multiply accumulate, DPU converts the
+ * accumulator back to the output type and writes it, and RDMA fetches the
+ * per channel requantisation records DPU applies.
+ */
+#define R_CNA(reg, val)  emit_raw(regs, 0x201, (reg), (val))
+#define R_CORE(reg, val) emit_raw(regs, 0x801, (reg), (val))
+#define R_DPU(reg, val)  emit_raw(regs, 0x1001, (reg), (val))
+#define R_RDMA(reg, val) emit_raw(regs, 0x2001, (reg), (val))
+
+/*
+ * The output converter is a multiply and a right shift applied to the
+ * accumulator. Both come from the one float the quantisation gives us, the
+ * input scale times the weight scale over the output scale, taken apart into
+ * its mantissa and its exponent rather than computed in floating point.
+ */
+static void
+rkt_out_cvt(float conv_scale, unsigned truncate_bits, unsigned *scale,
+            unsigned *shift)
+{
+   uint32_t bits = fui(conv_scale);
+   int exponent = (int)((bits >> 23) & 0xff) - 127;
+   unsigned sc, sh;
+
+   /*
+    * The multiplier keeps the top fifteen bits of the mantissa, so it is a
+    * fixed point value with fifteen fractional bits and the shift that undoes
+    * it is fifteen less the float's own exponent.
+    */
+   sh = 15 - exponent;
+
+   if (truncate_bits > 0)
+      sh--;
+
+   /* The mantissa, rounded on the bit below the fifteen that are kept. */
+   sc = ((bits >> 9) & 0x7fff) + ((bits >> 8) & 1);
+   if (sc > 0x7fff) {
+      sc = 1 << 14;
+      sh--;
+   }
+   /* The converter expects a normalised multiplier. */
+   if (sc < (1 << 14))
+      sc |= 1 << 14;
+
+   *scale = sc;
+   *shift = sh - 1;
+}
+
+static void
+fill_regcmd_rk3576(struct rkt_ml_subgraph *subgraph,
+                   const struct rkt_operation *operation,
+                   struct util_dynarray *regs, unsigned task_num)
+{
+   struct split_task *task =
+      util_dynarray_element(&operation->tasks, struct split_task, task_num);
+   unsigned input_width = task->input_width;
+   unsigned output_width = task->output_width;
+   unsigned kernel = task->weights_width;
+   unsigned stride = task->stride_x;
+   unsigned output_rows = task->output_height;
+
+   /*
+    * The convolution buffer is addressed in whole feature atoms, so a channel
+    * count that is not a multiple of one is rounded up here and the weight
+    * buffer is padded to match.
+    */
+   unsigned input_channels = ALIGN(task->input_channels_real,
+                                   FEATURE_ATOMIC_SIZE);
+   unsigned output_channels = task->output_channels_real;
+   unsigned output_channels_padded = ALIGN(output_channels, 2);
+   unsigned entries_per_slice =
+      rkt_entries_per_slice(input_width, task->input_channels_real);
+   unsigned weight_bytes_per_kernel = input_channels * kernel * kernel * 2;
+
+   uint32_t feature_addr =
+      rkt_get_tensor(subgraph, operation->input_index)->phys_addr +
+      task->input_offset;
+   uint32_t weight_addr = rkt_resource(operation->weights)->phys_addr;
+   uint32_t output_addr =
+      rkt_get_tensor(subgraph, operation->output_index)->phys_addr +
+      task->output_offset;
+   uint32_t bias_addr = rkt_resource(operation->biases)->phys_addr;
+
+   unsigned cvt_scale, cvt_shift;
+
+   rkt_out_cvt((task->input_scale * task->weights_scale) / task->output_scale,
+               operation->truncate_bits, &cvt_scale, &cvt_shift);
+
+   /* Point every unit at the first of its two register groups. */
+   R_CNA(0x1004, 0x0000000e);
+   R_CORE(0x3004, 0x0000000e);
+   R_CNA(0x1038, 0x00000007);
+   R_DPU(0x4004, 0x0000000e);
+   R_RDMA(0x5004, 0x0000000e);
+
+   R_CNA(0x100c, 0x00000000);
+   R_CNA(0x1010, 0x00000fff);
+   R_CNA(0x1014, (stride << 3) | stride);
+   R_CNA(0x1018, 0x40000404);
+   R_CNA(0x101c, input_channels * output_channels_padded * kernel * kernel);
+   R_CNA(0x1020, input_channels * kernel * kernel);
+   R_CNA(0x1024, (kernel >= 3 ? (((kernel - 1) << 8) | (kernel - 1)) << 16 : 0) |
+                    (output_channels_padded - 1));
+   R_CNA(0x1028,
+         ((entries_per_slice * task->input_height) << 16) | (input_channels - 1));
+   R_CNA(0x102c, ((input_width - 1) << 16) | (task->input_height - 1));
+   R_CNA(0x1030, (weight_bytes_per_kernel << 16) | (output_width - 1));
+   R_CNA(0x1034, output_width * output_rows - 1);
+   R_CNA(0x1038, 0x00000007);
+   R_CNA(0x103c, entries_per_slice << 16);
+   R_CNA(0x1040, 0x10000000);
+   R_CNA(0x1044, (input_width << 16) | entries_per_slice);
+   R_CNA(0x1048, 0x0000000b);
+   /* The input converter is bypassed; the requantisation is all in the DPU. */
+   R_CNA(0x104c, 0x00010001);
+   R_CNA(0x1050, 0x00010001);
+   for (uint32_t r = 0x1054; r <= 0x1074; r += 4)
+      R_CNA(r, 0x00000000);
+   R_CNA(0x1078, ((input_width - 1) << 16) | (task->input_height - 1));
+   R_CNA(0x107c, input_channels - 1);
+   R_CNA(0x1080, (task->pad_right << 24) | (task->pad_bottom << 16) |
+                    (task->pad_left << 8) | task->pad_top);
+   /*
+    * What a padded tap contributes. The multiply accumulate sees operands
+    * biased by 0x80, so padding with the input zero point in that domain is
+    * what makes a padded tap contribute nothing.
+    */
+   R_CNA(0x1084, (uint32_t)((int32_t)task->input_zero_point - 0x80));
+   R_CNA(0x1088, feature_addr);
+   R_CNA(0x108c, 0x000f000f);
+   R_CNA(0x1090, input_width * 4);
+   R_CNA(0x1094, input_width * operation->input_height);
+   R_CNA(0x1098, ALIGN(input_width * task->input_height, 4));
+   R_CNA(0x109c, 0x00000000);
+   R_CNA(0x1100, 0x00000000);
+   R_CNA(0x1104, 0x00000000);
+   R_CNA(0x1110, weight_addr);
+   R_CNA(0x1140, 0x00000000);
+   R_CNA(0x1144, 0x00000000);
+   R_CNA(0x118c, ((input_width - 1) << 16) | (operation->input_height - 1));
+
+   R_CORE(0x3018, 0x10000001);
+   R_CORE(0x301c, ((output_rows - 1) << 16) | (output_width - 1));
+   R_CORE(0x3020, output_channels - 1);
+   R_CORE(0x3024, 0x00000000);
+
+   R_DPU(0x400c, 0x40000004);
+   R_DPU(0x4010, 0x00000000);
+   R_DPU(0x4014, 0x00000000);
+   R_DPU(0x4018, output_addr);
+   R_DPU(0x401c, output_width * operation->output_height);
+   R_DPU(0x4020, output_width - 1);
+   R_DPU(0x4024, output_rows - 1);
+   R_DPU(0x4028, 0x00000000);
+   R_DPU(0x402c, output_channels - 1);
+   R_DPU(0x4030, ((output_channels - 1) << 16) | 0x0710);
+   R_DPU(0x4034, ((output_rows - 1) << 16) | (output_width - 1));
+   R_DPU(0x4038, 0x00120080);
+   R_DPU(0x403c, 0x00000000);
+   R_DPU(0x4044, 0x00000001);
+   R_DPU(0x4048, 0x80000000);
+   R_DPU(0x404c, 0x7fffffff);
+   /*
+    * How the output write is banked. It follows the parity of the number of
+    * feature atoms the output channels occupy, which is not the same as the
+    * channel count being a multiple of 32: the two agree on every count that is
+    * a multiple of 16 and part company at counts like 56, where only the parity
+    * form completes.
+    */
+   R_DPU(0x4050, (DIV_ROUND_UP(output_channels, FEATURE_ATOMIC_SIZE) & 1)
+                    ? 0x80011011 : 0x80011111);
+   R_DPU(0x4058, 0x80000000);
+   R_DPU(0x405c, 0x7fffffff);
+   R_DPU(0x4060, 0x00000903);
+   R_DPU(0x406c, 0x80000000);
+   R_DPU(0x4070, 0x7fffffff);
+   R_DPU(0x4074, 0x80000000);
+   R_DPU(0x4078, 0x7fffffff);
+   R_DPU(0x407c, 0x010041c1);
+   R_DPU(0x4080, 0x00000000);
+   R_DPU(0x4084, 0x00000001);
+   R_DPU(0x4088, 0x80000000);
+   R_DPU(0x408c, 0x7fffffff);
+   R_DPU(0x4090, 0x00000000);
+   R_DPU(0x4094, 0x00000000);
+   R_DPU(0x409c, 0x00000000);
+   R_DPU(0x40a4, 0x80000000);
+   R_DPU(0x40a8, 0x7fffffff);
+   /* The converter's own output is biased by 0x80, so the addend is relative. */
+   R_DPU(0x40ac, (uint32_t)((int32_t)task->output_zero_point - 0x80));
+   R_DPU(0x40b0, cvt_scale);
+   R_DPU(0x40b4, cvt_shift);
+   R_DPU(0x40b8, output_width * (2 * operation->output_height - output_rows));
+   R_DPU(0x40bc, 0x00000000);
+   R_DPU(0x40c0, 0x04440100);
+   R_DPU(0x40c8, 0x00000000);
+   R_DPU(0x40cc, 0x00000000);
+   R_DPU(0x40d0, 0x0040ffff);
+   for (uint32_t r = 0x4100; r <= 0x4120; r += 4)
+      R_DPU(r, 0x00000000);
+   R_DPU(0x4130, 0x00000000);
+   for (uint32_t r = 0x4140; r <= 0x4154; r += 4)
+      R_DPU(r, 0x00000000);
+   R_DPU(0x4160, 0x00000000);
+   R_DPU(0x4170, 0x00000000);
+   R_DPU(0x4174, 0x00000000);
+   for (uint32_t r = 0x4184; r <= 0x4194; r += 4)
+      R_DPU(r, 0x00000000);
+
+   R_RDMA(0x500c, output_width - 1);
+   R_RDMA(0x5010, output_rows - 1);
+   R_RDMA(0x5014, output_channels - 1);
+   R_RDMA(0x5018, 0x00000000);
+   R_RDMA(0x501c, 0x00000710);
+   R_RDMA(0x5020, bias_addr);
+   /*
+    * The second operand sits past the record table and past the per channel
+    * scales that follow it. rkt_fill_biases writes the descriptor there; the
+    * two have to agree on this offset or the unit reads a zero and the whole
+    * convolution comes back empty.
+    */
+   R_RDMA(0x5024, bias_addr + rkt_coef_table_bytes(output_channels) +
+                     ALIGN(output_channels, RKT_COEF_CHANNELS_PER_RECORD) * 2);
+   R_RDMA(0x5028, 0x00000000);
+   R_RDMA(0x502c, 0x00000000);
+   R_RDMA(0x5030, 0x00000000);
+   R_RDMA(0x5034, 0x00000041);
+   R_RDMA(0x5038, 0x00000000);
+   R_RDMA(0x5040, 0x00000000);
+   R_RDMA(0x5044, 0x40000010);
+   R_RDMA(0x5048, 0x00000000);
+   R_RDMA(0x504c, 0x00000000);
+   R_RDMA(0x5064, 0x00000000);
+   R_RDMA(0x506c, 0x00000000);
+   R_RDMA(0x5078, 0x00000000);
+   R_RDMA(0x507c, 0x00000000);
+
+   /*
+    * Engage each unit at its own enable rather than through the broadcast the
+    * RK3588 path uses, which restarts the sequencer mid stream and leaves the
+    * units running on a window that has not been committed yet.
+    */
+   R_CNA(0x1008, 0x0000001d);
+   R_CORE(0x3008, 0x0000001d);
+   R_DPU(0x4008, 0x0000001d);
+   R_RDMA(0x5008, 0x0000001d);
+}
+
+#undef R_CNA
+#undef R_CORE
+#undef R_DPU
+#undef R_RDMA
+
 void
 rkt_fill_regcmd(struct rkt_ml_subgraph *subgraph,
                 const struct rkt_operation *operation,
                 struct util_dynarray *regs, unsigned task_num)
 {
+   if (operation->soc == RKT_SOC_RK3576) {
+      fill_regcmd_rk3576(subgraph, operation, regs, task_num);
+      return;
+   }
+
    /*
     * TODO: We should only need to set all the registers on the regcmd for the first
     * task in an operation, but for now set them all to be sure.

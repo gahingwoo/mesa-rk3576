@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/half_float.h"
 #include "util/u_inlines.h"
 
 #include "rkt_coefs.h"
@@ -151,15 +152,26 @@ rkt_fill_biases_rk3576(struct rkt_ml_subgraph *subgraph,
                            poperation->conv.weight_tensor->dims[1] *
                            poperation->conv.weight_tensor->dims[2] *
                            poperation->conv.weight_tensor->dims[3];
+   /*
+    * The buffer holds three things. The records, then one fp16 weight scale per
+    * output channel, then a surface the second SDP operand is pointed at. Only
+    * the first word of that surface is written; the rest is zero but has to be
+    * allocated, since nothing tells the hardware how far it may read and the
+    * working driver has always left a float per weight element there.
+    */
+   unsigned scale_entries = ALIGN(output_channels,
+                                  RKT_COEF_CHANNELS_PER_RECORD);
+   unsigned buffer_bytes = table_bytes + scale_entries * 2 +
+                           MAX2(weight_elems, 8192) * sizeof(float);
    struct pipe_transfer *transfer;
    struct pipe_resource *rsc;
    float largest_scale = 1.0f;
    uint8_t *table;
 
    rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT,
-                            table_bytes + weight_elems * sizeof(float));
+                            buffer_bytes);
    table = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer);
-   memset(table, 0, table_bytes + weight_elems * sizeof(float));
+   memset(table, 0, buffer_bytes);
 
    if (scales) {
       largest_scale = scales[0];
@@ -181,9 +193,11 @@ rkt_fill_biases_rk3576(struct rkt_ml_subgraph *subgraph,
    }
 
    /*
-    * A record is shared by eight channels and the hardware reads all eight, so
-    * a trailing partial record is filled with the last real channel rather than
-    * left at zero, whose multiplier of zero would be a divide by nothing.
+    * A record is shared by eight channels, so a channel count that is not a
+    * multiple of eight leaves slots the hardware still reads. Filling them from
+    * the last real channel keeps them harmless where a zeroed multiplier would
+    * not be. Untested so far, since every shape this series covers has a
+    * channel count that is a multiple of eight.
     */
    if (output_channels % RKT_COEF_CHANNELS_PER_RECORD) {
       unsigned last = output_channels - 1;
@@ -205,9 +219,33 @@ rkt_fill_biases_rk3576(struct rkt_ml_subgraph *subgraph,
       }
    }
 
+   /*
+    * After the records come the per channel weight scales, one fp16 each, with
+    * a partial tail repeating the last real channel the way the records do.
+    */
+   {
+      uint16_t *fp16 = (uint16_t *)(table + table_bytes);
+      float weight_scale = poperation->conv.weight_tensor->scale;
+
+      for (unsigned i = 0; i < scale_entries; i++) {
+         unsigned oc = MIN2(i, output_channels - 1);
+
+         fp16[i] = _mesa_float_to_half(scales ? scales[oc] : weight_scale);
+      }
+   }
+
+   /*
+    * And the word the SDP's second operand points at, which is what
+    * rkt_fill_regcmd puts in 0x5024. Leaving it zero is not the same as leaving
+    * it unused: the unit reads it and a zero there is not a valid descriptor,
+    * which costs the whole convolution rather than some accuracy.
+    */
+   *(uint32_t *)(table + table_bytes + scale_entries * 2) = 0x1004;
+
    if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS)) {
       static int task = 0;
-      rkt_dump_buffer(table, "biases", 0, task++, 0, table_bytes);
+      rkt_dump_buffer(table, "biases", 0, task++, 0,
+                      table_bytes + scale_entries * 2 + 4);
    }
 
    pipe_buffer_unmap(pcontext, transfer);

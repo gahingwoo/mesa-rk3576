@@ -73,6 +73,23 @@ struct split_task {
    uint32_t regcfg_addr;
 };
 
+/*
+ * How many convolution buffer entries one row of the input surface takes. An
+ * entry holds four feature atoms, and a row that ends in three atoms takes a
+ * whole entry per column rather than three quarters of one.
+ */
+static inline unsigned
+rkt_entries_per_slice(unsigned input_width, unsigned input_channels)
+{
+   const unsigned atomics_per_entry = 4;
+   unsigned total = DIV_ROUND_UP(input_channels, FEATURE_ATOMIC_SIZE);
+   unsigned last = total % atomics_per_entry;
+
+   return (total / atomics_per_entry) * input_width +
+          (last == 3 ? input_width
+                     : DIV_ROUND_UP(last * input_width, atomics_per_entry));
+}
+
 struct rkt_operation {
    struct pipe_resource *regcmd;
    struct pipe_resource *weights;
