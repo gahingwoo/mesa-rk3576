@@ -5,6 +5,8 @@
  */
 
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "rkt_regcmd.h"
 #include "rkt_coefs.h"
@@ -1205,6 +1207,49 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x506c, 0x00000000);
    R_RDMA(0x5078, 0x00000000);
    R_RDMA(0x507c, 0x00000000);
+
+   /*
+    * ROCKET_REG_SET, a general late override: "0x4060=0x902,0x40d0=0x40ffff".
+    *
+    * Emitted AFTER everything else, so the last write wins and any register in
+    * the stream can be asked a question from the boot script instead of from a
+    * rebuild. The target is taken from the address, the same way the emitters
+    * above pick it: 0x1xxx CNA, 0x3xxx CORE, 0x4xxx DPU, 0x5xxx RDMA.
+    *
+    * Written for the output clamp hunt. Round 219 measured that the requant
+    * result never goes below zero: on a middle zero point model the whole
+    * negative half of every surface lands on exactly out_zp, and on a zero
+    * point model the same clamp is invisible because the model's own range
+    * starts there. Mesa's stream is byte identical to the vendor's linear
+    * configuration at every DPU register including all five clamp bound pairs,
+    * so whatever clamps is not something that has been read yet, and asking
+    * costs a flash per register without this.
+    */
+   {
+      const char *set = getenv("ROCKET_REG_SET");
+      char *dup = set ? strdup(set) : NULL, *save = NULL, *tok;
+      for (tok = dup ? strtok_r(dup, ",", &save) : NULL; tok;
+           tok = strtok_r(NULL, ",", &save)) {
+         char *eq = strchr(tok, '=');
+         if (!eq)
+            continue;
+         *eq = 0;
+         uint32_t reg = (uint32_t)strtoul(tok, NULL, 0);
+         uint32_t val = (uint32_t)strtoul(eq + 1, NULL, 0);
+         uint32_t tgt = (reg & 0xf000) == 0x1000 ? 0x201
+                        : (reg & 0xf000) == 0x3000 ? 0x801
+                        : (reg & 0xf000) == 0x4000 ? 0x1001
+                        : (reg & 0xf000) == 0x5000 ? 0x2001 : 0;
+         if (!tgt) {
+            fprintf(stderr, "rocket: REG_SET 0x%x has no target, skipped\n", reg);
+            continue;
+         }
+         fprintf(stderr, "rocket: REG_SET tgt %04x reg %04x = %08x\n",
+                 tgt, reg, val);
+         emit_raw(regs, tgt, reg, val);
+      }
+      free(dup);
+   }
 
    /*
     * ROCKET_NEXTPTR (RK3576 next-pointer experiment). Emit the RK3588-style trailer
