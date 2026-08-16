@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
 
@@ -30,7 +31,7 @@ calc_input_banks(struct rkt_operation *operation)
 {
    unsigned entries_per_slice = calc_entries_per_slice(operation);
    return DIV_ROUND_UP(entries_per_slice * operation->input_height,
-                       CBUF_ENTRIES_PER_BANK);
+                       operation->cbuf_entries_per_bank);
 }
 
 static unsigned
@@ -45,7 +46,7 @@ calc_weights_banks(struct rkt_operation *operation)
    if (!operation->depthwise)
       bytes *= operation->output_channels;
    entries = DIV_ROUND_UP(bytes, CBUF_ENTRY_SIZE);
-   banks = DIV_ROUND_UP(entries, CBUF_ENTRIES_PER_BANK);
+   banks = DIV_ROUND_UP(entries, operation->cbuf_entries_per_bank);
 
    /* Why do we need an extra bank? The calc above might be wrong on this HW */
    banks++;
@@ -136,6 +137,15 @@ fill_task(struct rkt_ml_subgraph *subgraph,
       } else
          task->input_surface_stride =
             (float)task->input_line_stride * (((float)task->input_height) - 1);
+   } else if (operation->soc == RKT_SOC_RK3576) {
+      /*
+       * RK3576 counts both strides in feature atoms, where RK3588 counts the
+       * line stride in quarter atoms and the surface stride in rows of four.
+       */
+      task->input_line_stride =
+         calc_line_stride(operation->input_width) / FEATURE_ATOMIC_SIZE;
+      task->input_surface_stride =
+         task->input_line_stride * (task->input_height - 1);
    } else {
       task->input_line_stride = calc_line_stride(operation->input_width) / 4;
       task->input_surface_stride =
@@ -172,7 +182,10 @@ fill_task(struct rkt_ml_subgraph *subgraph,
    else
       task->weights_kernels = ALIGN(operation->output_channels, 2);
 
-   task->surfaces_per_row = task->output_width * task->output_height * 2;
+   /* RK3588 counts a surface per half row, RK3576 one per row. */
+   task->surfaces_per_row = task->output_width * task->output_height;
+   if (operation->soc != RKT_SOC_RK3576)
+      task->surfaces_per_row *= 2;
    if (operation->depthwise)
       task->surfaces_per_row *= 2;
 }
@@ -186,7 +199,8 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
    unsigned input_banks_required = calc_input_banks(operation);
    unsigned weights_banks_required = calc_weights_banks(operation);
    unsigned available_weights_banks = weights_banks_required;
-   unsigned available_input_banks = CBUF_BANKS - weights_banks_required;
+   unsigned available_input_banks =
+      operation->cbuf_banks - weights_banks_required;
    unsigned pad_top;
    unsigned pad_bottom;
    unsigned pad_left;
@@ -195,14 +209,14 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
    calc_explicit_padding(operation, &pad_top, &pad_bottom, &pad_left,
                          &pad_right);
 
-   if (weights_banks_required + 1 < CBUF_BANKS) {
+   if (weights_banks_required + 1 < operation->cbuf_banks) {
       /* Full weights, partial input */
       operation->reuse_weights_cbuf = true;
    } else {
       /* Partial weights, partial input */
       operation->reuse_weights_cbuf = false;
       available_input_banks = 7;
-      available_weights_banks = CBUF_BANKS - available_input_banks;
+      available_weights_banks = operation->cbuf_banks - available_input_banks;
    }
 
    if (input_banks_required <= available_input_banks) {
@@ -213,7 +227,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
       task.num = 0;
       fill_task(subgraph, operation, &task);
       task.input_banks = input_banks_required;
-      task.weights_banks = CBUF_BANKS - task.input_banks;
+      task.weights_banks = operation->cbuf_banks - task.input_banks;
       task.input_height = operation->input_height;
 
       task.pad_top = pad_top;
@@ -230,7 +244,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
 
    struct split_task task = {0};
    unsigned available_slices =
-      (CBUF_ENTRIES_PER_BANK * available_input_banks) / entries_per_slice;
+      (operation->cbuf_entries_per_bank * available_input_banks) / entries_per_slice;
 
    task.num = 0;
    fill_task(subgraph, operation, &task);

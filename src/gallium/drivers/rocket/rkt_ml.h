@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2024 Tomeu Vizoso <tomeu@tomeuvizoso.net>
+ * Copyright (c) 2026 Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
 
@@ -76,6 +77,15 @@ struct rkt_operation {
    struct pipe_resource *regcmd;
    struct pipe_resource *weights;
    struct pipe_resource *biases;
+
+   /*
+    * Copied from the screen so the task split and the register encoders do not
+    * have to reach back through the context for something that cannot change
+    * during a subgraph.
+    */
+   enum rkt_soc soc;
+   unsigned cbuf_banks;
+   unsigned cbuf_entries_per_bank;
 
    bool depthwise;
    bool reuse_weights_cbuf;
