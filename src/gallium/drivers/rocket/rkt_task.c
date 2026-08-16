@@ -111,7 +111,38 @@ fill_task(struct rkt_ml_subgraph *subgraph,
    task->stride_x = operation->stride;
    task->stride_y = operation->stride;
 
+   /*
+    * ROCKET_PW_RESHAPE=W: re-express a 1x1 convolution's spatial surface as
+    * W columns, keeping W * H constant.
+    *
+    * A 1x1 convolution does not read its neighbours, so 56x56 and 3136x1 are
+    * the same arithmetic. charsiu computes 64 in, 56 out over 3136 ROWS to
+    * 175358 of 175616 with nothing off by more than one, while Mesa cannot
+    * complete the same work over a 56x56 SURFACE. Rounds 211 to 214 have ruled
+    * out the register stream, the output buffer, the input CBUF budget at six
+    * settings, and the output channel rounding, so the spatial shape is what
+    * is left to vary.
+    *
+    * The output will not match the reference under a reshape, because the
+    * surface it lands in is laid out differently. That is expected and does
+    * not matter: the question is only whether the job COMPLETES. A reshape
+    * that stops the timeout says the geometry is the fault even though its
+    * answer is wrong.
+    */
    task->input_width = operation->input_width;
+   if (operation->weights_width == 1 && operation->weights_height == 1) {
+      unsigned rw = rkt_env_u32("ROCKET_PW_RESHAPE", 0);
+
+      if (rw && operation->input_width * operation->input_height % rw == 0) {
+         unsigned total = operation->input_width * operation->input_height;
+
+         task->input_width = rw;
+         operation->input_width = rw;
+         operation->input_height = total / rw;
+         operation->output_width = rw;
+         operation->output_height = total / rw;
+      }
+   }
    if (task->input_width == 8 &&
        (operation->addition_input || operation->add_tensor != -1))
       task->input_width *= 2;

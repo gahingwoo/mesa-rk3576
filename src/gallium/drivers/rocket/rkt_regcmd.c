@@ -838,12 +838,18 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * channel is written out. A shape whose oc is already a multiple of 16 is
     * unaffected.
     *
-    * ROCKET_OC_PAIR restores the pair rounding, ROCKET_OC_ODD leaves an odd
-    * count alone as before.
+    * ⚠ ROUND 214 MEASURED IT AND IT IS NOT THE ANSWER. With oc rounded to the
+    * atom, pw64x56w56 timed out at 32 of 56, byte for byte what it does with
+    * the pair rounding, so the asymmetry above is real but harmless rather
+    * than the fault. It broke nothing either: pw64x41w56 stayed 41 of 41 with
+    * its oc_pad moved from 42 to 48, and pw33x64w56, whose oc is already 64,
+    * did not move. So the default goes back to the pair, because a change with
+    * no evidence behind it only costs weight buffer and clouds the next
+    * measurement, and ROCKET_OC_ATOM keeps it reachable.
     */
    unsigned oc_pad = getenv("ROCKET_OC_ODD")  ? oc
-                     : getenv("ROCKET_OC_PAIR") ? ALIGN(oc, 2)
-                                                : ALIGN(oc, FEATURE_ATOMIC_SIZE);
+                     : getenv("ROCKET_OC_ATOM") ? ALIGN(oc, FEATURE_ATOMIC_SIZE)
+                                                : ALIGN(oc, 2);
 
    R_CNA(0x101c, dw ? (oc * k * k * 2) : (ic_pad * oc_pad * k * k));
    R_CNA(0x1020, (dw ? oc : ic_pad) * k * k);
