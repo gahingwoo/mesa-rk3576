@@ -289,6 +289,20 @@ rkt_ml_operation_supported(struct pipe_context *pcontext,
           operation->conv.dilation_height_factor == 1)
          supported = true;
 
+      /*
+       * RK3576 has an encoder for a regular convolution only. A depthwise one,
+       * a pointwise one, and one whose input is an image with up to four
+       * channels each take a different datapath and a different weight layout,
+       * and none of them is implemented yet. Declining them here sends those
+       * layers to the CPU, where they are slow but right, rather than through
+       * an encoder that would accept them and return something wrong.
+       */
+      if (supported && rkt_screen(pcontext->screen)->soc == RKT_SOC_RK3576 &&
+          (rkt_is_depthwise(operation) ||
+           input_tensor->dims[3] <= 4 ||
+           (weight_tensor->dims[1] == 1 && weight_tensor->dims[2] == 1)))
+         supported = false;
+
       break;
    }
    case PIPE_ML_OPERATION_TYPE_ADD:

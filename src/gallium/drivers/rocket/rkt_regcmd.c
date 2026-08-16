@@ -538,8 +538,10 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
  * The RK3576 register map is not the RK3588 one at the same offsets, so this
  * SoC gets its own encoder rather than a set of conditionals inside the
  * existing one. It covers a regular convolution over uint8 operands, which is
- * one task per operation. Depthwise convolutions, pointwise ones and the row
- * windowing the wider layers need are separate work.
+ * one task per operation. A depthwise convolution, a pointwise one, an input
+ * with up to four channels, and the row windowing the wider layers need are
+ * each separate work; rkt_ml_operation_supported declines the first three so
+ * they do not reach this encoder at all.
  *
  * Four units are programmed. CNA reads the input surface and the weights into
  * the convolution buffer, CORE runs the multiply accumulate, DPU converts the
