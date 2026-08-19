@@ -1095,8 +1095,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 * agree, 128 is right and 0 reproduces today's floor; if they do
                 * not, the response across a sweep says by how much.
                 */
-               const char *lv = getenv("ROCKET_LIFT");
-               float lift = lv ? strtof(lv, NULL) : 128.0f;
+               float lift = (float)rkt_out_lift();
 
                if (mult > 0.0f && lift != 0.0f)
                   *A += (int32_t)(lift / mult + (lift > 0 ? 0.5f : -0.5f));

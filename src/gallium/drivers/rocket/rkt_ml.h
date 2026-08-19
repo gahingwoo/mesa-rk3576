@@ -7,6 +7,7 @@
 #ifndef RKT_ML_H
 #define RKT_ML_H
 
+#include <stdlib.h>
 #include <util/u_dynarray.h>
 
 #include "rkt_device.h"
@@ -250,6 +251,42 @@ rkt_entries_per_slice(unsigned input_width, unsigned input_channels)
    return (total / atomics_per_unit) * input_width
           + (last == 3 ? input_width
                        : DIV_ROUND_UP(last * input_width, atomics_per_unit));
+}
+
+/*
+ * THE LIFT, in the requant domain.
+ *
+ * Round 248 measured the RK3576 output stage as
+ *
+ *    byte = clamp(max(requant + L, 0) + offset, -128, 127) + 128
+ *
+ * with the floor applied BEFORE the offset, so a negative requant is gone
+ * before the offset can do anything about it. That is the floor at the output
+ * zero point conv2d-cal has shown since June.
+ *
+ * A byte of clamp(requant + out_zp, 0, 255), which is what the operation
+ * means, needs L + offset == out_zp - 128, and needs L >= 128 so the floor
+ * never bites. This driver shipped L = 0 with offset = out_zp - 0x80, which
+ * satisfies the sum and lets the floor bite; the fix is L = 128 with the
+ * offset 128 lower.
+ *
+ * ⚠ The two move TOGETHER. Round 248 lifted the accumulator and left the
+ * offset alone, and every measured entry came back exactly as that mistake
+ * predicts: conv2d-cal railed at the top with maxdiff 127, and pw33x64w56,
+ * whose out_zp is 0, came back uniformly 128 high, which is the lift with
+ * nothing taking it back. That is why this lives in one place.
+ */
+static inline int32_t
+rkt_out_lift(void)
+{
+   const char *v;
+
+   if (getenv("ROCKET_NO_LIFT"))
+      return 0;
+
+   v = getenv("ROCKET_LIFT");
+
+   return v ? (int32_t)strtol(v, NULL, 0) : 128;
 }
 
 #endif /* RKT_ML_H */
