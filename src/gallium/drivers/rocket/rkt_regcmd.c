@@ -1064,11 +1064,29 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     *
     * ROCKET_DPU4050_MOD32 restores the modulo form.
     */
-   R_DPU(0x4050, dw ? rkt_env_u32("ROCKET_DW_OW_CFG", dw_ow)
-                    : (getenv("ROCKET_DPU4050_CONST")
-                       || (getenv("ROCKET_DPU4050_MOD32") ? (oc % 32) == 0
-                                                          : (DIV_ROUND_UP(oc, FEATURE_ATOMIC_SIZE) & 1) == 0)
-                          ? 0x80011111 : 0x80011011));
+   /*
+    * ROCKET_DPU4050 replaces the whole word, which is what the single field
+    * sweep needs and neither of the two knobs below can do.
+    *
+    * Against registers.xml this driver's 0x80011111 differs from upstream's
+    * 0x124 in five fields nobody has explained: RGP_CNTER 8, RESERVED_0 34,
+    * SIZE_E_1 0, SIZE_E_0 4 and OW_SRC 1. Only SIZE_E_2 separates the two
+    * values this driver picks between. The five came from vendor captures and
+    * have never been varied one at a time. I told a reviewer that a value
+    * nobody can explain is a value nobody should be asked to review, then
+    * opened the merge request carrying all five, so this is the sweep that owes
+    * him an answer.
+    */
+   {
+      uint32_t ow_cfg = dw ? rkt_env_u32("ROCKET_DW_OW_CFG", dw_ow)
+                           : (getenv("ROCKET_DPU4050_CONST")
+                              || (getenv("ROCKET_DPU4050_MOD32")
+                                     ? (oc % 32) == 0
+                                     : (DIV_ROUND_UP(oc, FEATURE_ATOMIC_SIZE) & 1) == 0)
+                                 ? 0x80011111 : 0x80011011);
+
+      R_DPU(0x4050, rkt_env_u32("ROCKET_DPU4050", ow_cfg));
+   }
    /*
     * BS_CFG (0x4040): the RK3576 emitter never set this, so BS_RELU_BYPASS (bit 6)
     * defaults to 0 -> the BS stage applies a RELU, clamping the negative half of a
