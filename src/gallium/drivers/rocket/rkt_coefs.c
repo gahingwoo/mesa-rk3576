@@ -1055,6 +1055,52 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
              * and the dead stage is upstream of everything. If the output does
              * move, the DPU reads A fine and only the CNA to CMAC path is dead.
              */
+            /*
+             * THE LIFT. charsiu round 163 measured the RK3576 output stage on
+             * this silicon with a control that separates a floor at zero from a
+             * rail at -128, and it is
+             *
+             *    out = clamp(max(requant, 0) + offset, -128, 127)
+             *
+             * so the clamp comes BEFORE the offset and a negative requant is
+             * gone before the offset can do anything about it. That is the
+             * whole of the floor at the output zero point that conv2d-cal has
+             * shown since June.
+             *
+             * Adding 128/mult to A raises the surface by exactly 128 in the
+             * requant domain, which puts every value a signed byte can hold
+             * above the floor, and offset = out_zp - 0x80, which this driver
+             * already emits, takes the same 128 back:
+             *
+             *    max(rq + 128, 0) + (out_zp - 128) = rq + out_zp for rq >= -128
+             *
+             * The lift goes into an int32 accumulator and comes out in the
+             * output domain, so the only cost is the rounding the requant
+             * already had. The per channel multiplier is in_sc * wt_sc[oc] /
+             * out_sc, since C carries the channel's share as 16 * relative.
+             *
+             * ROCKET_NO_LIFT is the control: with it the negative half of a two
+             * sided output must come back flat at the output zero point.
+             */
+            if (!getenv("ROCKET_NO_LIFT")) {
+               float in_sc = poperation->input_tensors[0]->scale;
+               float wt_sc = wscales ? wscales[oc]
+                                     : poperation->conv.weight_tensor->scale;
+               float out_sc = poperation->output_tensors[0]->scale;
+               float mult = in_sc * wt_sc / out_sc;
+               /*
+                * ROCKET_LIFT is the amount, in the requant domain, and it is a
+                * knob rather than a constant because charsiu's 128 was measured
+                * against charsiu's own output convention. If the two drivers
+                * agree, 128 is right and 0 reproduces today's floor; if they do
+                * not, the response across a sweep says by how much.
+                */
+               const char *lv = getenv("ROCKET_LIFT");
+               float lift = lv ? strtof(lv, NULL) : 128.0f;
+
+               if (mult > 0.0f && lift != 0.0f)
+                  *A += (int32_t)(lift / mult + (lift > 0 ? 0.5f : -0.5f));
+            }
             if (getenv("ROCKET_ATEST"))
                *A = (int32_t)strtoul(getenv("ROCKET_ATEST"), NULL, 0);
             if (getenv("ROCKET_DW_ATEST") && rkt_is_depthwise(poperation)) {
