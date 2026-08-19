@@ -1015,6 +1015,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
 
                   if (mult > 0.0f && bias != 0.0f)
                      a += (int64_t)(bias / mult + (bias > 0 ? 0.5f : -0.5f));
+                  a += rkt_a_bias();
                }
                *A = (int32_t)a;
                /*
@@ -1139,6 +1140,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
 
                if (mult > 0.0f && bias != 0.0f)
                   *A += (int32_t)(bias / mult + (bias > 0 ? 0.5f : -0.5f));
+               *A += rkt_a_bias();
             }
             if (getenv("ROCKET_ATEST"))
                *A = (int32_t)strtoul(getenv("ROCKET_ATEST"), NULL, 0);

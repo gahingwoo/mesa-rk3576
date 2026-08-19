@@ -341,4 +341,29 @@ rkt_out_round(void)
    return v ? strtof(v, NULL) : 0.0f;
 }
 
+/*
+ * ROCKET_ABIAS, added to A directly, in the accumulator's own counts.
+ *
+ * ⚠ ROCKET_ROUND above is in requant counts and lands in A as
+ * round(value/mult), which is an INTEGER, so the smallest step it can make is
+ * one accumulator count and the requant value that produces it depends
+ * entirely on the operator. Round 256 swept it from 0.001 to 0.25 and read a
+ * step at 0.15 on mn_dw1 as a property of the pixel distribution. It was not.
+ * mn_dw1's multiplier is 0.2922, so round(0.15/0.2922) is where that integer
+ * crosses from 0 to 1, and the same sweep was adding 0 to mn_dw25, 1 to
+ * mn_conv0 and mn_pw24, 2 and 3 to mn_pw2, and 10 to conv2d-cal. Different
+ * models were being asked different questions.
+ *
+ * What that sweep did establish, where it happened to land on 1: mn_pw24 went
+ * from 99.81 percent of pixels exact to 100.00, byte exact, and mn_dw1 from
+ * 85.62 to 98.88. This knob asks the same thing of every operator.
+ */
+static inline int32_t
+rkt_a_bias(void)
+{
+   const char *v = getenv("ROCKET_ABIAS");
+
+   return v ? (int32_t)strtol(v, NULL, 0) : 0;
+}
+
 #endif /* RKT_ML_H */
