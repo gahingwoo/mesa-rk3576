@@ -983,6 +983,32 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                   a <<= a_sh;
                else if (a_sh < 0)
                   a >>= -a_sh;
+               /*
+                * THE LIFT BELONGS HERE TOO, and round 251 is what leaving it
+                * out looks like. rkt_fill_regcmd takes the lift back out of the
+                * output offset for EVERY task, this record included, so a
+                * depthwise whose A was never lifted gets the compensation
+                * without the thing being compensated. Every MobileNet layer
+                * carrying a depthwise broke that way while mn_L00, a plain
+                * first convolution, stayed correct at 32 of 32.
+                *
+                * Added after the ASHIFT because the lift is defined in the
+                * requant domain, which is where A lands. ASHIFT defaults to 0
+                * and deliberately warps A against the MAC when it does not, so
+                * the two do not compose and this is only right at 0.
+                */
+               {
+                  float in_sc = poperation->input_tensors[0]->scale;
+                  float wt_sc = wscales
+                                   ? wscales[oc]
+                                   : poperation->conv.weight_tensor->scale;
+                  float out_sc = poperation->output_tensors[0]->scale;
+                  float mult = in_sc * wt_sc / out_sc;
+                  float lift = (float)rkt_out_lift();
+
+                  if (mult > 0.0f && lift != 0.0f)
+                     a += (int64_t)(lift / mult + (lift > 0 ? 0.5f : -0.5f));
+               }
                *A = (int32_t)a;
                /*
                 * Q4, matching the regular path a few lines below rather than
