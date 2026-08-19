@@ -1004,7 +1004,8 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                                    : poperation->conv.weight_tensor->scale;
                   float out_sc = poperation->output_tensors[0]->scale;
                   float mult = in_sc * wt_sc / out_sc;
-                  float lift = (float)rkt_out_lift();
+                  float lift = (float)rkt_out_lift(
+                     poperation->output_tensors[0]->zero_point);
 
                   if (mult > 0.0f && lift != 0.0f)
                      a += (int64_t)(lift / mult + (lift > 0 ? 0.5f : -0.5f));
@@ -1121,7 +1122,8 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 * agree, 128 is right and 0 reproduces today's floor; if they do
                 * not, the response across a sweep says by how much.
                 */
-               float lift = (float)rkt_out_lift();
+               float lift = (float)rkt_out_lift(
+                     poperation->output_tensors[0]->zero_point);
 
                if (mult > 0.0f && lift != 0.0f)
                   *A += (int32_t)(lift / mult + (lift > 0 ? 0.5f : -0.5f));

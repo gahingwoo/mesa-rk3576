@@ -277,7 +277,7 @@ rkt_entries_per_slice(unsigned input_width, unsigned input_channels)
  * nothing taking it back. That is why this lives in one place.
  */
 static inline int32_t
-rkt_out_lift(void)
+rkt_out_lift(int32_t output_zero_point)
 {
    const char *v;
 
@@ -285,8 +285,33 @@ rkt_out_lift(void)
       return 0;
 
    v = getenv("ROCKET_LIFT");
+   if (v)
+      return (int32_t)strtol(v, NULL, 0);
 
-   return v ? (int32_t)strtol(v, NULL, 0) : 128;
+   /*
+    * ⚠ THE LIFT IS THE OUTPUT ZERO POINT, not a constant, and round 252 is why.
+    *
+    * A valid uint8 output means the requantised value lies in
+    * [-out_zp, 255 - out_zp], so out_zp is the SMALLEST lift that clears the
+    * floor, and with it the identity collapses to
+    *
+    *   clamp(max(rq + out_zp, 0) - 128, -128, 127) + 128
+    *     == clamp(rq + out_zp, 0, 255)
+    *
+    * which is what the operation means, with the offset a constant -128. The
+    * floor stops being something to work around and becomes the output's own
+    * lower clamp.
+    *
+    * A fixed 128 was measurably worse on anything whose zero point is 0, where
+    * the floor cannot move a uint8 pixel and the lift is pure cost. The cost is
+    * rounding: lift/mult goes into A as an integer while lift/mult is not one,
+    * so each layer lands within half a count and a chain accumulates it.
+    * Invisible on a single operator, and round 252 measured all three single
+    * operator cases byte identical either way, but MobileNet came back 999 of
+    * 1001 against 1000 without any lift, and mn_L02 16 of 64 against 22. At
+    * out_zp 0 this returns 0 and there is nothing to round.
+    */
+   return output_zero_point > 0 ? output_zero_point : 0;
 }
 
 #endif /* RKT_ML_H */
