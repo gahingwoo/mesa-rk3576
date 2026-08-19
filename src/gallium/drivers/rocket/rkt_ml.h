@@ -314,4 +314,31 @@ rkt_out_lift(int32_t output_zero_point)
    return output_zero_point > 0 ? output_zero_point : 0;
 }
 
+/*
+ * ROCKET_ROUND, in counts of the requantised output, added to A alongside the
+ * lift and by the same mechanism.
+ *
+ * The hardware computes floor((acc + A) * mult) while tflite's requant is a
+ * RoundingDivideByPOT, which rounds a half away from zero. Round 254 measured
+ * the consequence directly: every single operator is correct to one count and
+ * EVERY MISS IS THE HARDWARE READING LOW, 100.0 percent of them on five
+ * different layers at three input seeds. That is a systematic rounding
+ * difference, not noise, and since A is added before the multiply, adding
+ * 0.5/mult to it turns the floor into a round.
+ *
+ * ⚠ It is a knob and not 0.5 because the sign is not uniform across the
+ * regression set. conv2d-cal's misses are all the other way, the hardware
+ * reading HIGH, and rkt_out_cvt adds 1 to the emitted scale, which biases the
+ * multiplier up. There are two opposed sources of one count and their balance
+ * depends on the model, so the amount is measured rather than assumed.
+ * Defaults to 0, which reproduces every round up to 254 exactly.
+ */
+static inline float
+rkt_out_round(void)
+{
+   const char *v = getenv("ROCKET_ROUND");
+
+   return v ? strtof(v, NULL) : 0.0f;
+}
+
 #endif /* RKT_ML_H */

@@ -1006,9 +1006,15 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                   float mult = in_sc * wt_sc / out_sc;
                   float lift = (float)rkt_out_lift(
                      poperation->output_tensors[0]->zero_point);
+                  /*
+                   * The offset takes the LIFT back out and knows nothing about
+                   * the rounding term, which is the point: one is compensated
+                   * and the other is a correction that has to survive.
+                   */
+                  float bias = lift + rkt_out_round();
 
-                  if (mult > 0.0f && lift != 0.0f)
-                     a += (int64_t)(lift / mult + (lift > 0 ? 0.5f : -0.5f));
+                  if (mult > 0.0f && bias != 0.0f)
+                     a += (int64_t)(bias / mult + (bias > 0 ? 0.5f : -0.5f));
                }
                *A = (int32_t)a;
                /*
@@ -1123,10 +1129,16 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 * not, the response across a sweep says by how much.
                 */
                float lift = (float)rkt_out_lift(
-                     poperation->output_tensors[0]->zero_point);
+                  poperation->output_tensors[0]->zero_point);
+               /*
+                * The offset takes the LIFT back out and knows nothing about
+                * the rounding term, which is the point: one is compensated and
+                * the other is a correction that has to survive.
+                */
+               float bias = lift + rkt_out_round();
 
-               if (mult > 0.0f && lift != 0.0f)
-                  *A += (int32_t)(lift / mult + (lift > 0 ? 0.5f : -0.5f));
+               if (mult > 0.0f && bias != 0.0f)
+                  *A += (int32_t)(bias / mult + (bias > 0 ? 0.5f : -0.5f));
             }
             if (getenv("ROCKET_ATEST"))
                *A = (int32_t)strtoul(getenv("ROCKET_ATEST"), NULL, 0);
