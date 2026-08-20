@@ -1076,6 +1076,28 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * nobody can explain is a value nobody should be asked to review, then
     * opened the merge request carrying all five, so this is the sweep that owes
     * him an answer.
+    *
+    * ROUND 260 RAN IT. Each field moved to upstream's value on its own with the
+    * other four left alone, on conv2d-cal at 128 output channels and
+    * pw64x88w56 at 88, three baselines with no drift between them:
+    *
+    *   RGP_CNTER  8 -> 0   wrong output, 0 of 128 and 14 of 88, maxdiff 255,
+    *                       and no hang, so this one is purely arithmetic
+    *   RESERVED_0 34 -> 0  output identical to the baseline on both, but the
+    *                       job times out. Load bearing for completion only.
+    *                       ⚠The score is printed after the timeout, so treat
+    *                       the hang as the result and the number as colour.
+    *   SIZE_E_1   0 -> 1   identical on both, no hang. NOT load bearing.
+    *   SIZE_E_0   4 -> 1   wrong output and a timeout
+    *   OW_SRC     1 -> 0   wrong output and a timeout
+    *
+    * Upstream's whole 0x124 times out, which is the control that had to break.
+    * Every timeout landed inside the entry that set the value and the health
+    * check recovered after each, so none of it is contamination from the entry
+    * before.
+    *
+    * Four of five are load bearing. SIZE_E_1 is left at 0 rather than moved to
+    * upstream's 1, because two shapes is not every shape.
     */
    {
       uint32_t ow_cfg = dw ? rkt_env_u32("ROCKET_DW_OW_CFG", dw_ow)
