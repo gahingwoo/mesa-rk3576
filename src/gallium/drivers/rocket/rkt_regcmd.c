@@ -1033,7 +1033,13 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     *
     * on all ten. Seven of those were fitted and three were PREDICTED before
     * being compiled: 16 and 80 give 0, a value the fitted points never showed,
-    * and 112 gives 2. This driver hardcoded 0x00013133, which is the 32
+    * and 112 gives 2.
+    *
+    * The REASON, which Igor Paunovic derived from the padding and which the
+    * mask above only restates: depthwise pads the output channels to 64, so the
+    * last bank holds one to four 16-channel atoms, and SIZE_E_2 is that count
+    * minus one. Checked against all 13 depthwise models on disk, 13 of 13,
+    * including the three counts above that were predicted rather than fitted. This driver hardcoded 0x00013133, which is the 32
     * channel case, so every depthwise with a channel count outside 32, 96, 160
     * and so on was configured with the wrong one.
     *
@@ -1061,6 +1067,15 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * Verified offline that the two forms are identical at 16, 32, 48, 64, 80,
     * 96, 112, 128, 144 and 160, so nothing the vendor sweep measured moves, and
     * on this board only oc 56 changes: 41, 64 and 128 all keep their value.
+    *
+    * ⚠ AND THE VENDOR'S OWN COMPILER SAYS THE SAME THING, at the same count.
+    * Scoring both forms against all 81 regular .rknn on disk gives the parity
+    * form 0 wrong and the modulo form 1 wrong, and the single point they
+    * disagree on in that corpus is ocp56 -- oc 56, ic 64, 56x56, k 1, stride 1
+    * -- which the toolkit compiles to 0x80021111, SIZE_E_2 = 1, the parity
+    * answer. Every other model has an oc where the two agree, which is why the
+    * original ten point sweep could not choose. The board and the toolkit now
+    * pick out the same discriminating count independently.
     *
     * ROCKET_DPU4050_MOD32 restores the modulo form.
     */
@@ -1096,8 +1111,20 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * check recovered after each, so none of it is contamination from the entry
     * before.
     *
-    * Four of five are load bearing. SIZE_E_1 is left at 0 rather than moved to
-    * upstream's 1, because two shapes is not every shape.
+    * Four of five are load bearing, and SIZE_E_1 is not -- but "left at 0
+    * because two shapes is not every shape" was weaker than the truth.
+    *
+    * Decoding 0x4050 out of all 94 vendor .rknn on disk (oc 4 to 1024, ic 3 to
+    * 1024, 1x1 to 224x224, k 1/3/5, stride 1 and 2) splits it exactly:
+    *
+    *   SIZE_E_0 = 4   in all 94, it never moves
+    *   SIZE_E_1 = 0   in all 81 regular models
+    *            = 1   in all 13 depthwise models
+    *
+    * So SIZE_E_1's axis is the depthwise flag, not the output channel count,
+    * and no oc can be the shape that leans on it. 0 is what the vendor emits on
+    * every regular conv, and upstream's 1 is its depthwise value -- which the
+    * depthwise word below already carries. It is not an unexplained constant.
     */
    {
       uint32_t ow_cfg = dw ? rkt_env_u32("ROCKET_DW_OW_CFG", dw_ow)
