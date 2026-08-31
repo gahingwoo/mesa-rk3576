@@ -233,7 +233,7 @@ rkt_fc_width(unsigned input_width)
  * rkt_task.c has always carried that same trailing-three rule, in units of the
  * 128 byte CBUF entry it banks with, and this file used a plain division for
  * the register instead. The two agree unless the atomic count is 3 modulo 4,
- * that is unless the layer has 33 to 48 input channels, or 113 to 128, and so
+ * that is unless the layer has 33 to 48 input channels, or 97 to 112, and so
  * on.
  *
  * The vendor sides with the rule. Across 87 compiled .rknn it reproduces
@@ -328,7 +328,7 @@ rkt_out_lift(int32_t output_zero_point)
  *
  * ⚠ It is a knob and not 0.5 because the sign is not uniform across the
  * regression set. conv2d-cal's misses are all the other way, the hardware
- * reading HIGH, and rkt_out_cvt adds 1 to the emitted scale, which biases the
+ * reading HIGH, and rkt_cvt_round adds 1 to the emitted scale, which biases the
  * multiplier up. There are two opposed sources of one count and their balance
  * depends on the model, so the amount is measured rather than assumed.
  * Defaults to 0, which reproduces every round up to 254 exactly.

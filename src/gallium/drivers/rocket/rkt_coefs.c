@@ -169,7 +169,9 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
        * SHORTER than what the hardware reads. See the ic_pad comment below.
        */
       /* both counts round to what the CNA is told: ic to the feature atom
-       * since round 197, oc likewise since round 214 */
+       * since round 197; oc rounds to the PAIR, because round 214 measured the
+       * atom on the oc side and nothing moved, so it stays behind
+       * ROCKET_OC_ATOM (see the oc_pad comment in rkt_regcmd.c) */
       weights_size = rkt_pw_ic_padded(input_channels_real) *
                      (getenv("ROCKET_OC_ATOM")
                          ? ALIGN(output_channels_real, FEATURE_ATOMIC_SIZE)
@@ -320,10 +322,10 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
     *
     *   buf[ky*(OC*16) + oc*16 + kx*4 + ic] = w[oc][ky][kx][ic] - 0x80   (ic 0..2)
     *   buf[... + kx*4 + 3]                 = pad (weight_zp - 0x80)       (alpha lane)
-    *   the 4th kx slot (kx=3, bytes 12..15 of each oc unit)             = 0
+    *   the 4th kx slot (kx=3, bytes 12..15 of each oc unit)             = pad
     *
-    * So each (ky, oc) is a 16-byte unit of three [R,G,B,pad] groups plus a zero
-    * group; ky stride = OC*16 = 512, oc stride = 16. Total = KH * OC * 16 = 1536.
+    * So each (ky, oc) is a 16-byte unit of three [R,G,B,pad] groups plus a
+    * fourth pad group; ky stride = OC*16 = 512, oc stride = 16. Total = KH * OC * 16 = 1536.
     */
    if (is_rk3576_firstconv) {
       uint8_t pad = zero_point - 0x80;
@@ -424,9 +426,10 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
        * CMAC computes it and the DPU, which is told the real count, never
        * writes it.
        */
-      /* rounds to the feature atom since round 214; see the oc_pad comment in
-       * rkt_regcmd.c. The buffer has to be as wide as the count the CNA is
-       * given, exactly as the ic side had to be. */
+      /* rounds to the PAIR by default: round 214 measured the feature atom
+       * here and nothing moved, so it stays behind ROCKET_OC_ATOM; see the
+       * oc_pad comment in rkt_regcmd.c. The buffer has to be as wide as the
+       * count the CNA is given, exactly as the ic side had to be. */
       unsigned oc_n = getenv("ROCKET_OC_ODD")
                          ? output_channels_real
                          : getenv("ROCKET_OC_ATOM")
@@ -745,9 +748,9 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
     * capturing the vendor buffer for identifiable convs (symmetric/asymmetric,
     * zero/non-zero bias): per group of 8 output channels, 64 bytes =
     *   [ 8x int32 A | 8x int16 B | 8x int16 C ]
-    *   A[oc] = 0x80 * ( sum_kernel(wt_q - wt_zp) + bias_q[oc] )
+    *   A[oc] = bias_q[oc] - (in_zp - 0x80) * sum_kernel(wt_q - wt_zp)
     *   B     = 0x80 - wt_zp                       (per layer)
-    *   C[oc] = 0x4000 - (in_zp - 0x80) * sum_kernel(wt_q - wt_zp)
+    *   C[oc] = 16 * ( wt_sc[oc] / max_oc(wt_sc) )  (a Q4 ratio, so 1.0 = 16)
     * The CMAC accumulates with the (wt_q - 0x80) stored weights and the HW adds
     * B * per-output-input-sum + bias, which corrects for wt_zp != 0x80. mesa's
     * old single-uint32-per-channel bias left this uncompensated, so every layer
@@ -815,7 +818,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
        * bias back down (see rkt_out_shift_add). Dropping the 0x80 here was
        * tried on the board and did not de-saturate (the conv accumulator is
        * scaled regardless of A), confirming the factor belongs on both terms.
-       * ROCKET_BIAS_NOSCALE=1 drops it for comparison.
+       * The default drops it; ROCKET_BIAS_SCALE80=1 applies it for comparison.
        */
       int a_scale = getenv("ROCKET_BIAS_SCALE80") ? 0x80 : 1; /* default 1: the HW does not scale A by 0x80 */
 
@@ -885,8 +888,8 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
           * rather than producing nothing.
           */
          /*
-          * ROCKET_DW_REC48: a DEPTHWISE layer uses a 48 byte coefficient
-          * record, not the 64 byte one.
+          * A DEPTHWISE layer uses a 48 byte coefficient record, not the 64
+          * byte one.
           *
           * Decoded from the vendor runtime capture (sv_dwu, ic = oc = 32 at
           * 112x112, k=3, s=1, weights and bias known here exactly). The
@@ -1330,8 +1333,8 @@ biases_done:
              * more channels by accident than one word does on purpose.
              */
             /*
-             * ROCKET_SCALE_TABLE: write the per-channel weight scale as fp16,
-             * one entry per output channel, which is what the vendor puts here.
+             * Write the per-channel weight scale as fp16, one entry per
+             * output channel, which is what the vendor puts here.
              *
              * Decoded from the runtime capture. The surface 0x5020 points at is
              *
@@ -1401,7 +1404,7 @@ biases_done:
              * not. ROCKET_SCALE_OFF, which still writes one word there, sits
              * in between at distinct 60.
              *
-             * The mechanism is an address collision. fill_regcmd_firstconv
+             * The mechanism is an address collision. fill_first_regcmd_rk3576_firstconv
              * points 0x5024, the second SDP operand, at bias_addr + 0x100 and
              * always has, while the generic path computes it. For 32 output
              * channels rkt_coef_table_bytes() is 4 * 64 = 256, which IS 0x100,

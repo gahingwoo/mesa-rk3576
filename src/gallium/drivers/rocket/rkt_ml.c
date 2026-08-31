@@ -324,7 +324,7 @@ compile_operation(struct rkt_ml_subgraph *subgraph,
           * regcmd address into the trailing PC_BASE_ADDRESS/PC_REGISTER_AMOUNTS
           * slots. RK3576 instead dispatches each task as its own PC submit (the
           * kernel iterates the drm_rocket_task array), and the per-window regcmd
-          * ends in real unit registers — so this patch would corrupt them.
+          * ends in real unit registers -- so this patch would corrupt them.
           *
           * Patch next address and amount of regs to fetch, positions are relative
           * to end */
@@ -520,7 +520,10 @@ static bool
 tensor_quantization_supported(struct pipe_tensor *tensor)
 {
    /*
-    * Per-axis quantization not supported, for details see:
+    * Per-axis quantization not supported. Only the ACTIVATIONS are held to
+    * this: rkt_ml_operation_supported() calls it on the input and output
+    * tensors only, because per-axis weights and biases are handled (see the
+    * comment at the call site). For details see:
     * https://ai.google.dev/edge/litert/models/quantization_spec#per-axis_vs_per-tensor
     */
    return tensor->scales == NULL && tensor->zero_points == NULL;
@@ -701,8 +704,9 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
    /*
     * RK3576 whole-graph, gated on ROCKET_WHOLE_GRAPH so the DEFAULT stays the
     * known-good per-op path (normal inference still runs without the env).
-    * The vendor-exact test: ROCKET_WHOLE_GRAPH=1 (this strips the in-stream
-    * OP_EN) + kernel rocket.multitask_poll=1 + rocket.perjob_ppinit=0 (the vendor
+    * The vendor-exact test: ROCKET_WHOLE_GRAPH=1 + ROCKET_STRIP_OPEN=1 (that
+    * second one is what strips the in-stream OP_EN; WHOLE_GRAPH alone only
+    * packs the graph) + kernel rocket.multitask_poll=1 + rocket.perjob_ppinit=0 (the vendor
     * never re-inits the PP state per job) + rocket.wg_open=0x1 (vendor PC_OP_EN
     * pulse) -- let the units engage from the arming the way the vendor's do,
     * instead of the in-stream broadcast that restarts the PC.

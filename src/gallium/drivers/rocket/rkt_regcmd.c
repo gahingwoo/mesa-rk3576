@@ -28,8 +28,10 @@ rkt_out_shift_add(void)
 }
 
 /*
- * RK3576 firstconv OUT_CVT board-sweep override. Default = the vendor capture
- * value (no change). ROCKET_FC_OFFSET / ROCKET_FC_SCALE / ROCKET_FC_SHIFT let
+ * RK3576 firstconv OUT_CVT board-sweep override. Default = the requant this
+ * file computes from the tensor scales, the same one the generic path uses;
+ * the vendor capture literals it used to carry are gone. ROCKET_FC_OFFSET /
+ * ROCKET_FC_SCALE / ROCKET_FC_SHIFT let
  * the conv0 requant (DPU 0x40ac/0x40b0/0x40b4) be swept on the board without a
  * rebuild, to decide whether conv0's flat (distinct=2) output is a real-MAC
  * being crushed by requant (output lights up when scale is raised / shift
@@ -53,8 +55,10 @@ rkt_env_i32(const char *name, int def)
 /*
  * How the 15 bit OUT_CVT multiplier is taken out of the fp32 requant scale.
  *
- * Both emitters do ((fui(M) >> 9) & 0x7fff) + 1, which always rounds the
- * mantissa UP, and the +1 has never been questioned because "within one count"
+ * Both emitters USED TO do ((fui(M) >> 9) & 0x7fff) + 1, which always rounds
+ * the mantissa UP -- the legacy RK3588 fill_first_regcmd still does, and both
+ * RK3576 emitters now add rkt_cvt_round() instead. The +1 went unquestioned
+ * because "within one count"
  * has been the pass mark since the first round, so a surface uniformly one
  * count out and an exact one score the same.
  *
@@ -63,8 +67,9 @@ rkt_env_i32(const char *name, int def)
  * bit below the field is set. ROCKET_RN selects, so all three can be measured
  * against each other on one flash rather than argued about:
  *
- *   0, the default   +1, always up, what every result so far was measured with
- *   1                round to nearest
+ *   0                +1, always up, what the results before this knob landed
+ *                    were measured with
+ *   1, the default   round to nearest
  *   2                truncate
  */
 static unsigned
@@ -159,7 +164,7 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    /*
     * The input width the CNA is told about, which is no longer the tensor's.
     * rkt_fc_width() widens it so the last window reads real bytes instead of
-    * the hardware's broken right pad; the five registers below are the ones
+    * the hardware's broken right pad; the registers below are the ones
     * that carry it. Each matches its captured literal exactly when the width
     * is left narrow, which is how they were identified:
     *
@@ -183,7 +188,7 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x1034, 0x000030ff);   /* out_w*out_h-1 = 12543 */
    R_CNA(0x1038, 0x00000007);
    R_CNA(0x103c, 0x000f0000);
-   R_CNA(0x1040, 0x10000000);   /* CBUF_CON0 — matches the vendor runtime capture */
+   R_CNA(0x1040, 0x10000000);   /* CBUF_CON0 -- matches the vendor runtime capture */
    R_CNA(0x1044, (fc_w << 16) | 0x0f);
    R_CNA(0x1048, 0x000e38e0);
    R_CNA(0x104c, 0x40004000);   /* CVT (quant) */
@@ -415,7 +420,7 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
        * right size and the right shape for it.
        *
        * The generic path's ROCKET_CVT_DOWN does NOT reach here: it lives in
-       * the generic emitter and this is fill_regcmd_firstconv. Round 88 swept
+       * the generic emitter and this is fill_first_regcmd_rk3576_firstconv. Round 88 swept
        * it against conv0 and measured nothing, twice over, because 2 would not
        * have been enough either.
        */
@@ -662,9 +667,10 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    uint32_t reuse = (wnum > 0 && (!tile_jobs || tile_cbuf)) ? task->cbuf_reuse_row * surf : 0;  /* DATA_REUSE base */
 
    /*
-    * DPU/CORE output-height field: non-windowed layers pack two output rows per
-    * surface line ((oh-1)>>1); windowed layers emit one line per output row of
-    * the window (win_orows-1), matching how the windowed CNA feeds the DPU.
+    * DPU/CORE output-height field: one surface line per output row of the
+    * window (win_orows-1), matching how the windowed CNA feeds the DPU. A
+    * non-windowed layer is a single window covering the whole output, so this
+    * is oh-1 there; the two-output-rows-per-line form ((oh-1)>>1) is gone.
     */
    unsigned dpu_lines = win_orows - 1;
 
@@ -870,7 +876,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * data-bank offset. It is 0 (vendor-matched) so a chained layer's data lands in
     * the SAME CBUF bank the previous layer left occupied -> the CNA sees its input
     * window "already staged" and skips the DMA (dt_rd=0 -> zero). This path is the
-    * dw/pw (chained) layers only; conv0 uses fill_regcmd_firstconv. Giving them a
+    * dw/pw (chained) layers only; conv0 uses fill_first_regcmd_rk3576_firstconv. Giving them a
     * DIFFERENT (empty) bank should force a fresh DMA from 0x1088 (which already
     * points at the previous layer's DRAM output). Test: does dt_rd go 0 -> >0? */
    /* ROCKET_WT_BANK (Fork A weight-fetch, 2026-07-04): give the POINTWISE (standard-
@@ -900,7 +906,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_CNA(0x107c, ic_pad - 1);
    /* stride-2: depthwise (conv0) uses 0x00000101; a normal conv needs the
     * 0x0202 SURF_STRIDE high field (vendor capture of this k=5 s=2 conv). */
-   /* The non-capped (ROCKET_NO_DW_TILE) single-task dw value 0x01010101 is a
+   /* The non-capped single-task dw value 0x01010101 is a
     * mesa invention the vendor NEVER emits -- its tiled dw alternates
     * 0x01000101 (tile0) / 0x01010100 (tile>0).  ROCKET_DW_SURF0 forces the
     * single-task dw to the vendor tile-0 value 0x01000101 to test whether the
@@ -1014,8 +1020,12 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * 0x4050 depends on the output channel count. Compiling vendor .rknn at ten
     * output channel counts from 16 to 160 with everything else held fixed
     * (vendor-capture/gen_geom.py) gives 0x80011111 for every multiple of 32 and
-    * 0x80011011 for every count that is 16 more than one, 10 out of 10, which is
-    * the bit that says whether the last 32-channel group is only half full.
+    * 0x80011011 for every count that is 16 more than one, 10 out of 10.
+    *
+    * ⚠ The "last 32-channel group is only half full" reading of that bit is the
+    * oc % 32 form and it is WRONG; the block further down corrects it. The bit
+    * follows the PARITY of DIV_ROUND_UP(oc, 16), which this sweep could not
+    * tell apart because every count it covered is a multiple of 16.
     *
     * The constant here was the 128-channel value, so it was right for
     * conv2d-cal and wrong for every conv with 16, 48, 80, 112 or 144 output
@@ -1124,9 +1134,16 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     *            = 1   in all 13 depthwise models
     *
     * So SIZE_E_1's axis is the depthwise flag, not the output channel count,
-    * and no oc can be the shape that leans on it. 0 is what the vendor emits on
-    * every regular conv, and upstream's 1 is its depthwise value -- which the
-    * depthwise word below already carries. It is not an unexplained constant.
+    * and no oc can be the shape that leans on it.
+    *
+    * ⚠ AND UPSTREAM'S 1 IS NOT ITS DEPTHWISE VALUE, which this comment claimed
+    * for several revisions. All four values, read off the emitters rather than
+    * inferred: upstream writes SIZE_E_1 = 1 on a regular convolution and 3 on a
+    * depthwise one (0x124 and 0x36c, since the field is bits 7:5), while the
+    * vendor writes 0 and 1. So the two disagree on BOTH, and upstream's regular
+    * 1 merely happens to equal the vendor's depthwise 1 -- which is the
+    * coincidence the old sentence mistook for an explanation. 0 is what the
+    * vendor emits on every regular conv, which is what this emits.
     */
    {
       uint32_t ow_cfg = dw ? rkt_env_u32("ROCKET_DW_OW_CFG", dw_ow)
@@ -1172,7 +1189,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    {
       /*
        * OUT_CVT offset override (additive, in output units). After dropping the
-       * 0x80 from A (ROCKET_BIAS_NOSCALE) the output sits ~0x80 too high (min
+       * 0x80 from A the output sits ~0x80 too high (min
        * clips at out_zp, the negative half lost) -- the requant offset must
        * re-align to out_zp. ROCKET_OUT_OFFSET=N forces it to test that.
        */
@@ -1237,14 +1254,18 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    } else {
       R_RDMA(0x501c, dw ? 0x0510 : 0x0710);
       R_RDMA(0x5020, bias_addr);
-      /* Second SDP operand points just past the [A|B|C] bias structure
-       * (DIV_ROUND_UP(oc,8)*64 bytes); it lands in the zeroed pad of the bias bo. */
+      /* Second SDP operand points just past the per-channel record table and
+       * the fp16 scale table; it lands in the zeroed pad of the bias bo. The
+       * record table is DIV_ROUND_UP(oc,8)*64 bytes for a regular conv and
+       * DIV_ROUND_UP(oc,8)*2*48 for a depthwise, which is why the size comes
+       * from rkt_coef_table_bytes() rather than from *64 here. */
       /*
        * The second operand sits PAST the per-channel fp16 scale table, not on
        * it. The runtime capture puts 0x5020 at the A/B/C table, then oc fp16
        * scale entries, then 0x5024: for 32 output channels the vendor's
        * 0x5020 to 0x5024 delta is 320 bytes, which is 256 of table plus 64 of
-       * scales, while this line computes 256. ROCKET_SCALE_TABLE fills those
+       * scales. This line computes that same 320: it used to stop at 256, and
+       * it now adds rkt_scale_table_bytes(). The scale table fills those
        * entries, so the pointer has to clear them.
        */
       /*
@@ -1324,7 +1345,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
 
    /*
     * ROCKET_NEXTPTR (RK3576 next-pointer experiment). Emit the RK3588-style trailer
-    * — two PC-register slots, PC next-data-ADDRESS (0x10) + next-data-AMOUNT — right
+    * -- two PC-register slots, PC next-data-ADDRESS (0x10) + next-data-AMOUNT -- right
     * before the op_en, so the whole-graph packer can chain each task to the next by
     * patching them (rkt_pack_graph_regcmd). Tests whether the RK3576 PC follows
     * next-pointers (RK3588's mechanism) rather than only task_number auto-striding,
@@ -1348,7 +1369,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * committed geometry survives. (Same mechanism rkt_ml.c uses for the packed path.)
     */
    if (getenv("ROCKET_STRIP_OPEN")) {
-      /* test: kernel-pulse only — latches geometry but units never engage */
+      /* test: kernel-pulse only -- latches geometry but units never engage */
    } else if (getenv("ROCKET_BCAST_OPEN")) {
       emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x1d); /* legacy: restarts PC */
    } else {
@@ -1430,11 +1451,11 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    /*
     * RK3576 CNA registers the RK3588-era path omits entirely (found by testing
     * the board's working register sequence). These are layer-independent:
-    *   CLK_GATE(0x1090)=0x2a — disable clock-gating on the CNA CBUF/CS/CSC
+    *   CLK_GATE(0x1090)=0x2a -- disable clock-gating on the CNA CBUF/CS/CSC
     *     compute sub-blocks. Left at the 0 default the CNA accepts config and
     *     op_en but its datapath stays clock-gated and the executer never runs
     *     (configured + enabled but PENDING forever). This is the engage gate.
-    *   0x101c=0x600, 0x108c=0x000f000f — the other fixed CNA setup words the
+    *   0x101c=0x600, 0x108c=0x000f000f -- the other fixed CNA setup words the
     *     working sequence always writes.
     */
    EMIT(REG_CNA_CLK_GATE, 0x2a);
@@ -1443,7 +1464,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    /*
     * PROOF TEST (first conv 3->32 values from the working sequence): the rest of
     * the CNA registers the RK3588-era path omits. These are layer-DEPENDENT
-    * (hardcoded here for the first conv only — generalise later). Now that the
+    * (hardcoded here for the first conv only -- generalise later). Now that the
     * executer actually runs (PC_DMA descriptor dispatch), these data-path regs
     * matter: without them the CNA "runs" but stages/reads no feature data.
     */
@@ -1641,7 +1662,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
     * (SLCG_OP_EN = 0, second-level clock gating off) before MISC_CFG; mainline
     * mesa never writes it, so the MAC stays at its gated reset value and the
     * conv core reads weights + the first window but never produces output
-    * (dt_wr_core = 0). The external CBUF clocks being on isn't enough — this is
+    * (dt_wr_core = 0). The external CBUF clocks being on isn't enough -- this is
     * the per-unit SLCG inside the core block.
     */
    EMIT(REG_CORE_MAC_GATING, 0);
@@ -2016,7 +2037,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    /*
     * NOTE (RK3576): the board's working sequence does NOT issue any in-stream
-    * PP_CLEAR / re-arm / 0x0041 — it is pure per-unit config and is started by
+    * PP_CLEAR / re-arm / 0x0041 -- it is pure per-unit config and is started by
     * the kernel's PC_OP_EN pulse. We previously fired each task via an in-stream
     * PP_CLEAR (0x1e) for all four units; on RK3576 that left the compute
     * executers configured+enabled but never running. Drop the PP_CLEAR/re-arm/
