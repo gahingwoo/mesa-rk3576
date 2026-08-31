@@ -1039,9 +1039,11 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
     * mask above only restates: depthwise pads the output channels to 64, so the
     * last bank holds one to four 16-channel atoms, and SIZE_E_2 is that count
     * minus one. Checked against all 13 depthwise models on disk, 13 of 13,
-    * including the three counts above that were predicted rather than fitted. This driver hardcoded 0x00013133, which is the 32
-    * channel case, so every depthwise with a channel count outside 32, 96, 160
-    * and so on was configured with the wrong one.
+    * including the three counts above that were predicted rather than fitted.
+    *
+    * This driver hardcoded 0x00013133, which is the 32 channel case, so every
+    * depthwise with a channel count outside 32, 96, 160 and so on was
+    * configured with the wrong one.
     *
     * ROCKET_DW_OW_CFG forces a value, and setting it to 0x00013133 restores
     * the old constant as the control.
