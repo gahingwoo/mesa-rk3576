@@ -225,19 +225,44 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    if (rk356x)
       EMIT(REG_CMAC_CFG, 1);
 
-   uint32_t misc_cfg = CORE_MISC_CFG_QD_EN(1);
-   if (operation->depthwise)
-      misc_cfg |= CORE_MISC_CFG_DW_EN(1);
+   if (rk356x) {
+      /*
+       * The RK356x CORE block sits one word lower than the RK3588 one:
+       * MISC_CFG at 0x300c, DATAOUT_SIZE_0/1 at 0x3010/0x3014, and the
+       * word RK3588 has at 0x3030 at 0x302c. The vendor rk3566 compiler
+       * writes MISC_CFG = 0 for an int8 convolution (no QD_EN) and does
+       * not write CLIP_TRUNCATE; DW_EN and CLIP_TRUNCATE (0x3018) are
+       * placed by the same shift and are not checked against the vendor.
+       */
+      uint32_t misc_cfg = 0;
+      if (operation->depthwise)
+         misc_cfg |= CORE_MISC_CFG_DW_EN(1);
 
-   EMIT(REG_CORE_MISC_CFG, misc_cfg);
-   EMIT(REG_CORE_DATAOUT_SIZE_0,
-        CORE_DATAOUT_SIZE_0_DATAOUT_HEIGHT(task->output_height - 1) |
-           CORE_DATAOUT_SIZE_0_DATAOUT_WIDTH(task->output_width - 1));
-   EMIT(REG_CORE_DATAOUT_SIZE_1,
-        CORE_DATAOUT_SIZE_1_DATAOUT_CHANNEL(task->output_channels - 1));
-   EMIT(REG_CORE_CLIP_TRUNCATE,
-        CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(operation->truncate_bits));
-   emit_raw(regs, CORE | 0x1, 0x3030, 0);
+      emit_raw(regs, CORE | 0x1, REG_CORE_MISC_CFG - 4, misc_cfg);
+      emit_raw(regs, CORE | 0x1, REG_CORE_DATAOUT_SIZE_0 - 4,
+               CORE_DATAOUT_SIZE_0_DATAOUT_HEIGHT(task->output_height - 1) |
+                  CORE_DATAOUT_SIZE_0_DATAOUT_WIDTH(task->output_width - 1));
+      emit_raw(regs, CORE | 0x1, REG_CORE_DATAOUT_SIZE_1 - 4,
+               CORE_DATAOUT_SIZE_1_DATAOUT_CHANNEL(task->output_channels - 1));
+      if (operation->truncate_bits)
+         emit_raw(regs, CORE | 0x1, REG_CORE_CLIP_TRUNCATE - 4,
+                  CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(operation->truncate_bits));
+      emit_raw(regs, CORE | 0x1, 0x302c, 0);
+   } else {
+      uint32_t misc_cfg = CORE_MISC_CFG_QD_EN(1);
+      if (operation->depthwise)
+         misc_cfg |= CORE_MISC_CFG_DW_EN(1);
+
+      EMIT(REG_CORE_MISC_CFG, misc_cfg);
+      EMIT(REG_CORE_DATAOUT_SIZE_0,
+           CORE_DATAOUT_SIZE_0_DATAOUT_HEIGHT(task->output_height - 1) |
+              CORE_DATAOUT_SIZE_0_DATAOUT_WIDTH(task->output_width - 1));
+      EMIT(REG_CORE_DATAOUT_SIZE_1,
+           CORE_DATAOUT_SIZE_1_DATAOUT_CHANNEL(task->output_channels - 1));
+      EMIT(REG_CORE_CLIP_TRUNCATE,
+           CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(operation->truncate_bits));
+      emit_raw(regs, CORE | 0x1, 0x3030, 0);
+   }
 
    uint32_t feat_mode_cfg =
       DPU_FEATURE_MODE_CFG_BURST_LEN(15) | DPU_FEATURE_MODE_CFG_OUTPUT_MODE(2);
