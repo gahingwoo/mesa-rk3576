@@ -301,6 +301,18 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    if (operation->depthwise)
       feat_mode_cfg |= DPU_FEATURE_MODE_CFG_CONV_MODE(3);
 
+   if (rk356x) {
+      /*
+       * RK3568 TRM layout: OUTPUT_MODE bits 1-3, CONV_MODE bits 4-5,
+       * BURST_LEN bits 7-8 (0 = 4, 1 = 8, 2 = 16). The vendor uses
+       * OUTPUT_MODE 4, which the TRM does not list, and BURST_LEN 2:
+       * 0x108 in every RK356x stream seen.
+       */
+      feat_mode_cfg = (2 << 7) | (4 << 1);
+      if (operation->depthwise)
+         feat_mode_cfg |= 3 << 4;
+   }
+
    EMIT(REG_DPU_FEATURE_MODE_CFG, feat_mode_cfg);
    EMIT(REG_DPU_DATA_FORMAT, 0);
    EMIT(REG_DPU_OFFSET_PEND, 0);
