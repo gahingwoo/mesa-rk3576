@@ -163,6 +163,19 @@ fill_task(struct rkt_ml_subgraph *subgraph,
    task->surfaces_per_row = task->output_width * task->output_height * 2;
    if (operation->depthwise)
       task->surfaces_per_row *= 2;
+
+   /*
+    * The RK356x DPU counts its surface strides (DST_SURF_STRIDE and
+    * SURFACE_ADD) in 32-byte units, half the RK3588 values: the vendor
+    * rk3566 compiler writes out_w * out_h / 2 and out_w * out_h for 8x8,
+    * 16x16 and 6x10 outputs, and the RK3568 BSP capture agrees for 40x40.
+    * An odd out_w * out_h has not been checked.
+    */
+   if (rkt_is_rk356x(subgraph)) {
+      task->output_surface_stride =
+         DIV_ROUND_UP(task->output_surface_stride, 2);
+      task->surfaces_per_row = DIV_ROUND_UP(task->surfaces_per_row, 2);
+   }
 }
 
 void
