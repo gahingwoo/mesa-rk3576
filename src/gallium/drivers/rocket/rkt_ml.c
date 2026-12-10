@@ -167,6 +167,10 @@ compile_operation(struct rkt_ml_subgraph *subgraph,
       task->regcfg_addr =
          rkt_resource(operation->regcmd)->phys_addr + regcmd_offset;
 
+      if (getenv("ROCKET_DUMP_REGCMD"))
+         rkt_print_regcmd(stderr, i, (const uint64_t *)(regcmd + regcmd_offset),
+                          size);
+
       if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS))
          rkt_dump_buffer(regcmd, "regcmd", 0, i, regcmd_offset,
                          (size + 4) * sizeof(uint64_t));

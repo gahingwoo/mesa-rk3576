@@ -619,6 +619,18 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 }
 
 void
+rkt_print_regcmd(FILE *f, unsigned task_num, const uint64_t *regs,
+                 unsigned count)
+{
+   fprintf(f, "== task %u, %u entries\n", task_num, count);
+   for (unsigned i = 0; i < count; i++) {
+      fprintf(f, "%6u  tgt=%04x reg=%04x val=%08x\n", i,
+              (unsigned)(regs[i] >> 48), (unsigned)(regs[i] & 0xffff),
+              (unsigned)((regs[i] >> 16) & 0xffffffff));
+   }
+}
+
+void
 rkt_fill_regcmd(struct rkt_ml_subgraph *subgraph,
                 const struct rkt_operation *operation,
                 struct util_dynarray *regs, unsigned task_num)

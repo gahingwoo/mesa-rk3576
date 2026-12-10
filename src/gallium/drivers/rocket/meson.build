@@ -30,6 +30,17 @@ driver_rocket = declare_dependency(
   link_with : [librocketwinsys, librocket]
 )
 
+# TEST: prints the stream of one convolution without the hardware.
+executable(
+  'rocket_regcmd_dump',
+  [files('rkt_regcmd_dump.c'), rocket_registers],
+  include_directories : [inc_gallium_aux, inc_gallium, inc_include, inc_src],
+  link_with : [librocket, libgallium],
+  dependencies : [idep_mesautil, dep_libdrm],
+  build_by_default : false,
+  install : false,
+)
+
 shared_library('intercept',
    [files('intercept.c'), rocket_registers],
    include_directories : [inc_include],
