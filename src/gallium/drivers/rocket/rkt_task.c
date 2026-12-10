@@ -121,6 +121,21 @@ fill_task(struct rkt_ml_subgraph *subgraph,
       task->input_surface_stride = 112;
    }
 
+   /*
+    * RK356x CNA strides count 16-byte atoms (one pixel of a 16-channel
+    * surface): a line is the input width, a surface is width * height.
+    * That is what the vendor rk3566 compiler writes for every shape
+    * checked (8x8, 16x16 and 12x20 inputs, 16 to 64 channels, 1x1 and
+    * 3x3) and what the RK3568 BSP capture holds for 80x80x16. The
+    * single-channel (image input) path keeps its RK3588 values: no
+    * vendor stream for it has been checked.
+    */
+   if (rkt_is_rk356x(subgraph) && task->input_channels_real > 1) {
+      task->input_line_stride = operation->input_width;
+      task->input_surface_stride =
+         operation->input_width * operation->input_height;
+   }
+
    int output_line_stride = calc_line_stride(operation->output_width);
    task->output_surface_stride = output_line_stride * task->output_height;
    task->output_surface_stride /= FEATURE_ATOMIC_SIZE;
