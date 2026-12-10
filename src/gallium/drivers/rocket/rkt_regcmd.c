@@ -40,13 +40,39 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    unsigned output_zero_point = task->output_zero_point;
    unsigned weights_zero_point = task->weights_zero_point;
    unsigned offset = output_zero_point - 0x80;
+   const bool rk356x = rkt_is_rk356x(subgraph);
 
    uint32_t con0 = CNA_CBUF_CON0_WEIGHT_BANK(task->weights_banks) |
                    CNA_CBUF_CON0_DATA_BANK(task->input_banks);
    if (task_num > 0 && operation->reuse_weights_cbuf)
       con0 |= CNA_CBUF_CON0_WEIGHT_REUSE(1);
 
-   EMIT(REG_CNA_CBUF_CON0, con0);
+   if (rk356x) {
+      /*
+       * The vendor stream wakes all five units before any configuration,
+       * CMAC included: CNA, CMAC, CORE, then CBUF_CON0, then DPU and
+       * DPU_RDMA.
+       */
+      EMIT(REG_CNA_S_POINTER, CNA_S_POINTER_POINTER_PP_MODE(1) |
+                                 CNA_S_POINTER_EXECUTER_PP_EN(1) |
+                                 CNA_S_POINTER_POINTER_PP_EN(1));
+      EMIT(REG_CMAC_S_POINTER, CMAC_S_POINTER_POINTER_PP_MODE(1) |
+                                  CMAC_S_POINTER_EXECUTER_PP_EN(1) |
+                                  CMAC_S_POINTER_POINTER_PP_EN(1));
+      EMIT(REG_CORE_S_POINTER, CORE_S_POINTER_POINTER_PP_MODE(1) |
+                                  CORE_S_POINTER_EXECUTER_PP_EN(1) |
+                                  CORE_S_POINTER_POINTER_PP_EN(1));
+      EMIT(REG_CNA_CBUF_CON0, con0);
+      EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
+                                 DPU_S_POINTER_EXECUTER_PP_EN(1) |
+                                 DPU_S_POINTER_POINTER_PP_EN(1));
+      EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
+           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
+              DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
+              DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
+   } else {
+      EMIT(REG_CNA_CBUF_CON0, con0);
+   }
 
    EMIT(REG_CNA_DCOMP_REGNUM, 0);
    EMIT(REG_CNA_DCOMP_CTRL, 0);
@@ -62,14 +88,16 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_CNA_CONV_CON1, con1);
 
-   EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
-                              DPU_S_POINTER_EXECUTER_PP_EN(1) |
-                              DPU_S_POINTER_POINTER_PP_EN(1));
-   EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
-        DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
-           DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
-           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
-   EMIT(REG_CNA_CONV_CON1, con1);
+   if (!rk356x) {
+      EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
+                                 DPU_S_POINTER_EXECUTER_PP_EN(1) |
+                                 DPU_S_POINTER_POINTER_PP_EN(1));
+      EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
+           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
+              DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
+              DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
+      EMIT(REG_CNA_CONV_CON1, con1);
+   }
    EMIT(REG_CNA_CONV_CON2,
         CNA_CONV_CON2_FEATURE_GRAINS(
            50 + task->stride_y + 1)); /* Magic: Seems to pass the most tests */
