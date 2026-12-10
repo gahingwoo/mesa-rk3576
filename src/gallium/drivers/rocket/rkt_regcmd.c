@@ -162,9 +162,13 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
       EMIT(REG_CNA_CVT_CON4,
            CNA_CVT_CON4_CVT_SCALE3(scale) | CNA_CVT_CON4_CVT_OFFSET3(offset));
    } else {
+      /*
+       * The vendor rk3566 compiler does not set CVT_BYPASS (0xa, not 0xb);
+       * with scale 1 and offset 0 the converter is an identity either way.
+       */
       EMIT(REG_CNA_CVT_CON0, CNA_CVT_CON0_DATA_SIGN(1) |
                                 CNA_CVT_CON0_CVT_TYPE(1) |
-                                CNA_CVT_CON0_CVT_BYPASS(1));
+                                CNA_CVT_CON0_CVT_BYPASS(!rk356x));
       EMIT(REG_CNA_CVT_CON1, CNA_CVT_CON1_CVT_SCALE0(1));
       EMIT(REG_CNA_CVT_CON2, CNA_CVT_CON2_CVT_SCALE1(1));
       EMIT(REG_CNA_CVT_CON3, CNA_CVT_CON3_CVT_SCALE2(1));
@@ -508,7 +512,13 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
     */
    if (rk356x)
       emit_raw(regs, DPU_RDMA | 0x1, 0x5024, task->output_channels - 1);
-   EMIT(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
+   /*
+    * RK356x: the vendor writes NRDMA_CFG = 1 and zeroes 0x5030 and 0x503c
+    * (no RK3588 register there) in every convolution.
+    */
+   EMIT(REG_DPU_RDMA_RDMA_NRDMA_CFG, rk356x ? 1 : 0);
+   if (rk356x)
+      emit_raw(regs, DPU_RDMA | 0x1, 0x5030, 0);
    EMIT(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
 
    unsigned ew_stride =
@@ -528,6 +538,8 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    } else {
       EMIT(REG_DPU_RDMA_RDMA_ERDMA_CFG, DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DISABLE(1));
       EMIT(REG_DPU_RDMA_RDMA_EW_BASE_ADDR, 0);
+      if (rk356x)
+         emit_raw(regs, DPU_RDMA | 0x1, 0x503c, 0);
       EMIT(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE, 0);
    }
 
