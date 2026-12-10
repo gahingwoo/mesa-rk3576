@@ -145,8 +145,17 @@ compile_operation(struct rkt_ml_subgraph *subgraph,
 
          unsigned regs_to_fetch =
             util_dynarray_num_elements(&regcfgs[i + 1], uint64_t);
-         regs_to_fetch -= 4;
-         regs_to_fetch = align(regs_to_fetch / 2, 2);
+         if (rkt_is_rk356x(subgraph)) {
+            /*
+             * RK356x fetches one 64-bit entry per unit
+             * (pc_data_amount_scale 1 in the vendor driver): the vendor
+             * rk3566 stream asks for 0x48 to chain to a 73-entry task.
+             */
+            regs_to_fetch -= 1;
+         } else {
+            regs_to_fetch -= 4;
+            regs_to_fetch = align(regs_to_fetch / 2, 2);
+         }
          *reg_count_reg |= regs_to_fetch << 16;
       }
 
