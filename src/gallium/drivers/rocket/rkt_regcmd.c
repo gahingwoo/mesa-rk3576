@@ -124,7 +124,16 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_CNA_CBUF_CON0, con0);
 
-   EMIT(REG_CNA_CBUF_CON1, CNA_CBUF_CON1_DATA_ENTRIES(task->input_data_entries));
+   uint32_t cbuf_con1 = CNA_CBUF_CON1_DATA_ENTRIES(task->input_data_entries);
+
+   /*
+    * The vendor rk3566 compiler also puts the input width in the top half;
+    * the field is not described anywhere this driver has seen.
+    */
+   if (rk356x)
+      cbuf_con1 |= task->input_width << 16;
+
+   EMIT(REG_CNA_CBUF_CON1, cbuf_con1);
 
    if (task->input_channels_real == 1) {
       unsigned truncate = 14;

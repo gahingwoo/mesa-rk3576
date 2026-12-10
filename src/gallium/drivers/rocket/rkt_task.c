@@ -150,6 +150,17 @@ fill_task(struct rkt_ml_subgraph *subgraph,
             DIV_ROUND_UP(task->input_channels_real, FEATURE_ATOMIC_SIZE),
          8);
 
+   /*
+    * The RK356x CBUF_CON1 entry count is width * channels / 32 (channels
+    * padded to 16), twice the RK3588 value: 8 for 8x8x32 and 16x16x16, 16
+    * for 8x8x64, 6 for 12-wide x16 in the vendor rk3566 streams, 40 for
+    * 80-wide x16 in the RK3568 BSP capture. An odd width with 16 channels
+    * has not been checked.
+    */
+   if (rkt_is_rk356x(subgraph) && task->input_channels_real > 1)
+      task->input_data_entries =
+         DIV_ROUND_UP(task->input_width * task->input_channels, 32);
+
    task->weights_width = operation->weights_width;
    task->weights_height = operation->weights_height;
    task->weights_zero_point = operation->weights_zero_point;
