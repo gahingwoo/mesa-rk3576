@@ -373,11 +373,14 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_DPU_BS_OW_OP, DPU_BS_OW_OP_OW_OP(0x80 - weights_zero_point));
 
-   EMIT(REG_DPU_WDMA_SIZE_0,
-        DPU_WDMA_SIZE_0_CHANNEL_WDMA(task->output_channels - 1));
-   EMIT(REG_DPU_WDMA_SIZE_1,
-        DPU_WDMA_SIZE_1_HEIGHT_WDMA(task->output_height - 1) |
-           DPU_WDMA_SIZE_1_WIDTH_WDMA(task->output_width - 1));
+   /* RK356x streams never write WDMA_SIZE_0/1 (0x4058/0x405c). */
+   if (!rk356x) {
+      EMIT(REG_DPU_WDMA_SIZE_0,
+           DPU_WDMA_SIZE_0_CHANNEL_WDMA(task->output_channels - 1));
+      EMIT(REG_DPU_WDMA_SIZE_1,
+           DPU_WDMA_SIZE_1_HEIGHT_WDMA(task->output_height - 1) |
+              DPU_WDMA_SIZE_1_WIDTH_WDMA(task->output_width - 1));
+   }
    EMIT(REG_DPU_BN_CFG,
         DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
            DPU_BN_CFG_BN_ALU_BYPASS(1) | DPU_BN_CFG_BN_BYPASS(1));
@@ -497,6 +500,14 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_DPU_RDMA_RDMA_BRDMA_CFG, DPU_RDMA_RDMA_BRDMA_CFG_BRDMA_DATA_USE(1));
    EMIT(REG_DPU_RDMA_RDMA_BS_BASE_ADDR,
         rkt_resource(operation->biases)->phys_addr);
+   /*
+    * The vendor rk3566 compiler writes out_c - 1 to 0x5024, next to the BS
+    * base, in every convolution (0x1f, 0x3f, 0x2f for 32, 64, 48 output
+    * channels), the same value as CORE DATAOUT_SIZE_1. RK3588 has no
+    * register there. Presumably the BS fetch length; not confirmed.
+    */
+   if (rk356x)
+      emit_raw(regs, DPU_RDMA | 0x1, 0x5024, task->output_channels - 1);
    EMIT(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
    EMIT(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
 
@@ -533,6 +544,15 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    if (operation->depthwise)
       rdma_feat_mode_cfg |= DPU_RDMA_RDMA_FEATURE_MODE_CFG_CONV_MODE(3);
 
+   /*
+    * The vendor rk3566 compiler writes 0x4000 here for every convolution
+    * without an element-wise input; like the DPU FEATURE_MODE_CFG its
+    * fields are probably laid out differently from RK3588. The add case
+    * has no vendor stream to check and keeps the RK3588 value.
+    */
+   if (rk356x && operation->add_tensor == -1 && !operation->depthwise)
+      rdma_feat_mode_cfg = 0x4000;
+
    EMIT(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG, rdma_feat_mode_cfg);
    EMIT(REG_DPU_RDMA_RDMA_SRC_DMA_CFG, 0);
 
@@ -559,7 +579,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    if (operation->add_tensor != -1) {
       EMIT(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH,
            DPU_RDMA_RDMA_EW_SURF_NOTCH_EW_SURF_NOTCH(surf_notch));
-   } else {
+   } else if (!rk356x) {
       EMIT(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, 0x0);
    }
 
