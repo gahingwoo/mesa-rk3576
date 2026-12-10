@@ -30,6 +30,17 @@ extern int rocket_debug;
                    ##__VA_ARGS__);                    \
    } while (0)
 
+/*
+ * The NPU generations rocket knows about. RK3566 and RK3568 carry the same
+ * NPU (RK356X); it shares the NVDLA-derived units with RK3588 but has a
+ * smaller CBUF, a CMAC unit that has to be programmed and enabled, and a
+ * few registers at other offsets or in other units.
+ */
+enum rkt_soc {
+   RKT_SOC_RK3588 = 0,
+   RKT_SOC_RK356X,
+};
+
 struct rkt_ml_device {
    struct pipe_ml_device base;
    struct pipe_context *context;
@@ -47,6 +58,8 @@ struct rkt_screen {
    int fd;
    struct renderonly *ro;
    struct rkt_ml_device ml_device;
+
+   enum rkt_soc soc;
 };
 
 static inline struct rkt_screen *

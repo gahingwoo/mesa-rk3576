@@ -122,6 +122,18 @@ struct rkt_ml_subgraph {
    struct util_dynarray tensors;    /* pipe_resource* */
 };
 
+static inline struct rkt_screen *
+rkt_ml_subgraph_screen(const struct rkt_ml_subgraph *subgraph)
+{
+   return rkt_screen(subgraph->context->screen);
+}
+
+static inline bool
+rkt_is_rk356x(const struct rkt_ml_subgraph *subgraph)
+{
+   return rkt_ml_subgraph_screen(subgraph)->soc == RKT_SOC_RK356X;
+}
+
 bool
 rkt_ml_operation_supported(struct pipe_ml_device *pdevice, const struct pipe_ml_operation *operation);
 

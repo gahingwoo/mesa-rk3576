@@ -8,6 +8,9 @@
 
 #include "drm-uapi/rocket_accel.h"
 
+#include <dirent.h>
+#include <stdio.h>
+#include <string.h>
 #include <xf86drm.h>
 #include "util/os_mman.h"
 #include "util/ralloc.h"
@@ -23,6 +26,76 @@ static const struct debug_named_value rocket_debug_options[] = {
 
 DEBUG_GET_ONCE_FLAGS_OPTION(rocket_debug, "ROCKET_DEBUG", rocket_debug_options, 0)
 int rocket_debug = 0;
+
+static bool
+compatible_lists(const char *path, const char *compatible)
+{
+   char buf[512];
+   FILE *f = fopen(path, "rb");
+   size_t len;
+
+   if (!f)
+      return false;
+
+   len = fread(buf, 1, sizeof(buf) - 1, f);
+   fclose(f);
+   buf[len] = '\0';
+
+   /* A DT compatible property is a list of NUL-terminated strings. */
+   for (size_t i = 0; i < len; i += strlen(buf + i) + 1) {
+      if (!strcmp(buf + i, compatible))
+         return true;
+   }
+
+   return false;
+}
+
+/*
+ * The accel node belongs to a platform device the kernel driver registers
+ * itself, without an OF node, so the SoC is read from the NPU cores bound to
+ * the rocket driver. ROCKET_SOC overrides the detection.
+ */
+static enum rkt_soc
+rkt_detect_soc(void)
+{
+   const char *env = getenv("ROCKET_SOC");
+   enum rkt_soc soc = RKT_SOC_RK3588;
+   const char *drv = "/sys/bus/platform/drivers/rocket";
+   struct dirent *ent;
+   DIR *dir;
+
+   if (env) {
+      if (!strcmp(env, "rk3566") || !strcmp(env, "rk3568") ||
+          !strcmp(env, "rk356x"))
+         return RKT_SOC_RK356X;
+      if (!strcmp(env, "rk3588"))
+         return RKT_SOC_RK3588;
+      mesa_logw("rocket: unknown ROCKET_SOC=%s, detecting", env);
+   }
+
+   dir = opendir(drv);
+   if (!dir)
+      return soc;
+
+   while ((ent = readdir(dir))) {
+      char path[512];
+
+      if (ent->d_name[0] == '.')
+         continue;
+
+      snprintf(path, sizeof(path), "%s/%s/of_node/compatible", drv,
+               ent->d_name);
+      if (compatible_lists(path, "rockchip,rk3568-rknn-core") ||
+          compatible_lists(path, "rockchip,rk3566-rknn-core")) {
+         soc = RKT_SOC_RK356X;
+         break;
+      }
+   }
+
+   closedir(dir);
+
+   return soc;
+}
 
 static void
 rkt_destroy_screen(struct pipe_screen *pscreen)
@@ -241,6 +314,8 @@ rkt_screen_create(int fd,
    rocket_debug = debug_get_option_rocket_debug();
 
    rkt_screen->fd = fd;
+   rkt_screen->soc = rkt_detect_soc();
+   DBG("SoC: %s\n", rkt_screen->soc == RKT_SOC_RK356X ? "RK356x" : "RK3588");
 
    screen->get_screen_fd = rkt_screen_get_fd;
    screen->destroy = rkt_destroy_screen;
