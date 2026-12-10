@@ -12,7 +12,8 @@
 
 // http://nvdla.org/hw/v1/ias/unit_description.html#convolution-buffer
 #define CBUF_BANK_SIZE        32768
-#define CBUF_BANKS            12
+#define CBUF_BANKS_RK3588     12
+#define CBUF_BANKS_RK356X     8
 #define CBUF_ENTRIES_PER_BANK 256
 #define CBUF_ENTRY_SIZE       (CBUF_BANK_SIZE / CBUF_ENTRIES_PER_BANK)
 #define FEATURE_ATOMIC_SIZE   16
@@ -132,6 +133,13 @@ static inline bool
 rkt_is_rk356x(const struct rkt_ml_subgraph *subgraph)
 {
    return rkt_ml_subgraph_screen(subgraph)->soc == RKT_SOC_RK356X;
+}
+
+/* RK3588: 384 KiB of CBUF, RK3566/RK3568: 256 KiB. Same bank size. */
+static inline unsigned
+rkt_cbuf_banks(const struct rkt_ml_subgraph *subgraph)
+{
+   return rkt_is_rk356x(subgraph) ? CBUF_BANKS_RK356X : CBUF_BANKS_RK3588;
 }
 
 bool

@@ -155,11 +155,12 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
                 struct rkt_operation *operation)
 {
    /* Function mostly taken from NVDLA */
+   const unsigned cbuf_banks = rkt_cbuf_banks(subgraph);
    unsigned entries_per_slice = calc_entries_per_slice(operation);
    unsigned input_banks_required = calc_input_banks(operation);
    unsigned weights_banks_required = calc_weights_banks(operation);
    unsigned available_weights_banks = weights_banks_required;
-   unsigned available_input_banks = CBUF_BANKS - weights_banks_required;
+   unsigned available_input_banks = cbuf_banks - weights_banks_required;
    unsigned pad_top;
    unsigned pad_bottom;
    unsigned pad_left;
@@ -170,14 +171,14 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
    pad_left = operation->padding_left;
    pad_right = operation->padding_right;
 
-   if (weights_banks_required + 1 < CBUF_BANKS) {
+   if (weights_banks_required + 1 < cbuf_banks) {
       /* Full weights, partial input */
       operation->reuse_weights_cbuf = true;
    } else {
       /* Partial weights, partial input */
       operation->reuse_weights_cbuf = false;
       available_input_banks = 7;
-      available_weights_banks = CBUF_BANKS - available_input_banks;
+      available_weights_banks = cbuf_banks - available_input_banks;
    }
 
    if (input_banks_required <= available_input_banks) {
@@ -188,7 +189,7 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
       task.num = 0;
       fill_task(subgraph, operation, &task);
       task.input_banks = input_banks_required;
-      task.weights_banks = CBUF_BANKS - task.input_banks;
+      task.weights_banks = cbuf_banks - task.input_banks;
       task.input_height = operation->input_height;
 
       task.pad_top = pad_top;
