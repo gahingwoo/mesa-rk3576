@@ -193,22 +193,36 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_CNA_DCOMP_CTRL, 0);
    EMIT(REG_CNA_DCOMP_REGNUM, 0);
    EMIT(REG_CNA_DCOMP_ADDR0, rkt_resource(operation->weights)->phys_addr);
-   EMIT(REG_CNA_DCOMP_AMOUNT0, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT1, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT2, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT3, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT4, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT5, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT6, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT7, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT8, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT9, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT10, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT11, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT12, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT13, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT14, 0);
-   EMIT(REG_CNA_DCOMP_AMOUNT15, 0);
+
+   if (rk356x) {
+      /*
+       * RK356x decompression block: 8 ADDR words at 0x1110-0x112c and 8
+       * AMOUNT words at 0x1130-0x114c, where RK3588 has one ADDR and 16
+       * AMOUNTs from 0x1140. Decompression stays off: ADDR0 is the weight
+       * base, the rest is zero.
+       */
+      for (unsigned i = 1; i < 8; i++)
+         emit_raw(regs, CNA | 0x1, REG_CNA_DCOMP_ADDR0 + 4 * i, 0);
+      for (unsigned i = 0; i < 8; i++)
+         emit_raw(regs, CNA | 0x1, 0x1130 + 4 * i, 0);
+   } else {
+      EMIT(REG_CNA_DCOMP_AMOUNT0, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT1, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT2, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT3, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT4, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT5, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT6, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT7, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT8, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT9, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT10, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT11, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT12, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT13, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT14, 0);
+      EMIT(REG_CNA_DCOMP_AMOUNT15, 0);
+   }
 
    /*
     * The vendor rk3566 stream writes neither 0x1180 nor 0x1184. Where the
