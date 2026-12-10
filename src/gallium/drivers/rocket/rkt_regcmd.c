@@ -480,9 +480,16 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    util_dynarray_append_typed(regs, uint64_t, 0x0041000000000000);
 
    /* TRM: 64'h0081_0000_007f_0008 will set each block's op_en(CNA, CORE, ...,
-    * PPU_RDMA). */
-   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE,
-            PC_OPERATION_ENABLE_RESERVED_0(14) | PC_OPERATION_ENABLE_OP_EN(1));
+    * PPU_RDMA). One bit per unit: bit 0 CNA, bit 1 CMAC, bit 2 CORE, bit 3
+    * DPU, bit 4 DPU_RDMA. The RK3588 has no CMAC; the RK356x one has to be
+    * enabled with the others, as the vendor rk3566 stream does (0x1f).
+    */
+   if (rk356x)
+      emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x1f);
+   else
+      emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE,
+               PC_OPERATION_ENABLE_RESERVED_0(14) |
+                  PC_OPERATION_ENABLE_OP_EN(1));
 }
 
 void
