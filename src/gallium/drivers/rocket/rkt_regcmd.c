@@ -217,6 +217,14 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_CNA_PAD_CON1, pad_con1);
 
+   /*
+    * The vendor rk3566 compiler writes 1 here in every convolution task,
+    * between the CNA and the CORE configuration. What the word selects is
+    * not known.
+    */
+   if (rk356x)
+      EMIT(REG_CMAC_CFG, 1);
+
    uint32_t misc_cfg = CORE_MISC_CFG_QD_EN(1);
    if (operation->depthwise)
       misc_cfg |= CORE_MISC_CFG_DW_EN(1);
