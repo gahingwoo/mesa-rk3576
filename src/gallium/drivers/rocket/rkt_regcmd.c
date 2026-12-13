@@ -294,11 +294,12 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    /*
     * The vendor rk3566 compiler writes 1 here in every convolution task,
-    * between the CNA and the CORE configuration. What the word selects is
-    * not known.
+    * between the CNA and the CORE configuration, and 3 in every depthwise
+    * one (all MobileNetV1 depthwise layers swept): bit 1 looks like the
+    * depthwise mode of the MAC array. Bit 0 is not known.
     */
    if (rk356x)
-      EMIT(REG_CMAC_CFG, 1);
+      EMIT(REG_CMAC_CFG, operation->depthwise ? 3 : 1);
 
    if (rk356x) {
       /*
@@ -593,12 +594,13 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    /*
     * The vendor rk3566 compiler writes 0x4000 here for every convolution
-    * without an element-wise input; like the DPU FEATURE_MODE_CFG its
-    * fields are probably laid out differently from RK3588. The add case
-    * has no vendor stream to check and keeps the RK3588 value.
+    * without an element-wise input and 0x4006 for every depthwise one;
+    * like the DPU FEATURE_MODE_CFG its fields are laid out differently
+    * from RK3588 (CONV_MODE 3 at bit 1). The add case has no vendor
+    * stream to check and keeps the RK3588 value.
     */
-   if (rk356x && operation->add_tensor == -1 && !operation->depthwise)
-      rdma_feat_mode_cfg = 0x4000;
+   if (rk356x && operation->add_tensor == -1)
+      rdma_feat_mode_cfg = operation->depthwise ? 0x4006 : 0x4000;
 
    EMIT(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG, rdma_feat_mode_cfg);
    EMIT(REG_DPU_RDMA_RDMA_SRC_DMA_CFG, 0);
