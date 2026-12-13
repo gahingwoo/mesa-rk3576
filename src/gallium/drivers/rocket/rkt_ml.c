@@ -5,6 +5,8 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "pipe/p_state.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
@@ -498,7 +500,8 @@ find_first_consumer(struct rkt_ml_subgraph *subgraph, unsigned tensor_index)
 {
    util_dynarray_foreach (&subgraph->operations, struct rkt_operation,
                           operation) {
-      if (operation->input_index == tensor_index)
+      if (operation->input_index == tensor_index ||
+          (operation->ew_add && operation->add_tensor == (int)tensor_index))
          return operation;
    }
 
@@ -598,9 +601,19 @@ rkt_ml_operation_supported(struct pipe_context *pcontext,
        *
        * ROCKET_RK3576_ADD=1 accepts it again.
        */
-      if (rkt_screen(pcontext->screen)->soc == RKT_SOC_RK3576 &&
-          !getenv("ROCKET_RK3576_ADD"))
-         supported = false;
+      /*
+       * Round 553 wrote that stage as its own task (fill_regcmd_rk3576_ew),
+       * the way the vendor's toolkit emits it, so the add is accepted again
+       * on the RK3576. ROCKET_RK3576_ADD=0 declines it, the control. The
+       * element-wise task is laid out for the atom surface, so a tensor of
+       * four channels or fewer, which the RK3576 keeps tight, stays on the CPU.
+       */
+      if (rkt_screen(pcontext->screen)->soc == RKT_SOC_RK3576) {
+         const char *ra = getenv("ROCKET_RK3576_ADD");
+         if ((ra && !strcmp(ra, "0")) ||
+             operation->output_tensors[0]->dims[3] <= 4)
+            supported = false;
+      }
       break;
    default:
       supported = false;
@@ -639,7 +652,47 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
          util_dynarray_append(&subgraph->operations, struct rkt_operation,
                               operation);
          break;
-      case PIPE_ML_OPERATION_TYPE_ADD: {
+      case PIPE_ML_OPERATION_TYPE_ADD:
+         if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576) {
+            /*
+             * Its own task: the RK3576 conv emitter has no element-wise stage
+             * to fuse into. The operand with the smaller scale goes through
+             * the element-wise conversion, so its multiplier relative to the
+             * main operand is at most one. ROCKET_EW_SWAP=1 swaps them.
+             */
+            const struct pipe_ml_operation *po = &poperations[i];
+            struct pipe_tensor *t0 = po->input_tensors[0];
+            struct pipe_tensor *t1 = po->input_tensors[1];
+            bool swap = t1->scale > t0->scale;
+            if (getenv("ROCKET_EW_SWAP"))
+               swap = !swap;
+            struct pipe_tensor *tm = swap ? t1 : t0;
+            struct pipe_tensor *te = swap ? t0 : t1;
+            struct pipe_tensor *to = po->output_tensors[0];
+
+            operation.ew_add = true;
+            operation.soc = RKT_SOC_RK3576;
+            operation.input_index = tm->index;
+            operation.input_width = tm->dims[1];
+            operation.input_height = tm->dims[2];
+            operation.input_channels = tm->dims[3];
+            operation.input_zero_point = tm->zero_point;
+            operation.input_scale = tm->scale;
+            operation.add_tensor = te->index;
+            operation.add_zero_point = te->zero_point;
+            operation.add_scale = te->scale;
+            operation.output_index = to->index;
+            operation.output_width = to->dims[1];
+            operation.output_height = to->dims[2];
+            operation.output_channels = to->dims[3];
+            operation.output_zero_point = to->zero_point;
+            operation.output_scale = to->scale;
+            util_dynarray_init(&operation.tasks, NULL);
+            util_dynarray_append(&subgraph->operations, struct rkt_operation,
+                                 operation);
+            break;
+         }
+      {
          /* Fuse tensor addition into convolution*/
          struct rkt_operation *input_op_1 =
             find_producer(subgraph, poperations[i].input_tensors[1]->index);
@@ -695,6 +748,8 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
       }
 
       create_tensor(subgraph, operation->input_index, input_size);
+      if (operation->ew_add)
+         create_tensor(subgraph, operation->add_tensor, input_size);
    }
 
    /* Create output tensors */

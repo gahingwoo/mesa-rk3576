@@ -131,6 +131,16 @@ struct rkt_operation {
 
    int add_tensor;
 
+   /*
+    * RK3576 element-wise add, its own DPU and RDMA-only task rather than a
+    * stage fused into the conv before it (see fill_regcmd_rk3576_ew()).
+    * input_* is the operand the DPU reads as its main data, add_* the one the
+    * element-wise RDMA reads and rescales into it.
+    */
+   bool ew_add;
+   uint8_t add_zero_point;
+   float add_scale;
+
    /* SoC + CBUF geometry, copied from the screen so the per-operation task
     * splitter and register encoders can branch without a screen handle. */
    enum rkt_soc soc;

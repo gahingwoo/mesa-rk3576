@@ -250,6 +250,14 @@ void
 rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
                 struct rkt_operation *operation)
 {
+   /* The RK3576 element-wise add is one DPU/RDMA task over the whole tensor;
+    * nothing is staged in the CBUF, so there is nothing to split. */
+   if (operation->ew_add) {
+      struct split_task task = {0};
+      util_dynarray_append(&operation->tasks, struct split_task, task);
+      return;
+   }
+
    /* Function mostly taken from NVDLA */
    unsigned entries_per_slice = calc_entries_per_slice(operation);
    unsigned input_banks_required = calc_input_banks(operation);

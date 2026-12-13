@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 #include "rkt_regcmd.h"
 #include "rkt_coefs.h"
@@ -2050,11 +2051,186 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, 0x1d);
 }
 
+/*
+ * The RK3576 element-wise add, as one task with only the DPU and its RDMA
+ * engaged: the main operand comes in through the RDMA's source channel
+ * (0x5018), the other through its element-wise channel (0x5038), and the DPU
+ * writes the sum. Every word below is the one rknn-toolkit2 2.3.2 emits for
+ * a residual add on the RK3576 (vendor-capture/ew), with the shape, the three
+ * addresses and the two conversions filled in from the tensors.
+ *
+ * The arithmetic, read off that stream against the toolkit's own scales and
+ * zero points (signed domain, z = zp - 0x80):
+ *
+ *   acc = (main << 14) + (((ew - z_ew) * S) >> 2),   S = s_ew / s_main * 2^16
+ *   out = ((acc * M) >> (29 - e)) + z_out,           M = s_main / s_out
+ *                                                       / 2^e * 2^15
+ *
+ * 0x4080 carries -z_ew, 0x4084 the 2 and S, 0x40b0 M with bit 16 set as the
+ * vendor writes it, 0x40b4 the shift and 0x40ac the output offset. The
+ * vendor's output offset is z_out alone; the main operand's own zero point is
+ * folded in here as -z_main * s_main / s_out, which the toolkit's stream did
+ * not show (ROCKET_EW_NO_MAINZP=1 leaves it out, the vendor form).
+ *
+ * ROCKET_EW_REG_SET overrides any word, as ROCKET_REG_SET does for the conv.
+ */
+static void
+fill_regcmd_rk3576_ew(struct rkt_ml_subgraph *subgraph,
+                      const struct rkt_operation *operation,
+                      struct util_dynarray *regs, unsigned task_num)
+{
+#define R_DPU(reg, val)  emit_raw(regs, 0x1001, (reg), (val))
+#define R_RDMA(reg, val) emit_raw(regs, 0x2001, (reg), (val))
+   unsigned w = operation->output_width;
+   unsigned h = operation->output_height;
+   unsigned c = operation->output_channels;
+   uint32_t main_addr = rkt_get_tensor(subgraph, operation->input_index)->phys_addr;
+   uint32_t ew_addr = rkt_get_tensor(subgraph, operation->add_tensor)->phys_addr;
+   uint32_t out_addr = rkt_get_tensor(subgraph, operation->output_index)->phys_addr;
+
+   int z_main = (int)operation->input_zero_point - 0x80;
+   int z_ew = (int)operation->add_zero_point - 0x80;
+   int z_out = (int)operation->output_zero_point - 0x80;
+
+   double t = operation->add_scale / operation->input_scale;
+   uint32_t ew_scale = (uint32_t)lround(t * 65536.0);
+   if (ew_scale > 0xffff)
+      ew_scale = 0xffff;
+   uint32_t ew_shift = rkt_env_u32("ROCKET_EW_SHIFT", 2);
+
+   double r = operation->input_scale / operation->output_scale;
+   int e = 0;
+   double mant = frexp(r, &e);           /* r = mant * 2^e, mant in [0.5, 1) */
+   uint32_t m = (uint32_t)lround(mant * 32768.0);
+   if (m >= 32768) {
+      m = 16384;
+      e++;
+   }
+   uint32_t out_shift = (uint32_t)(29 - e);
+   int out_offset = z_out;
+   if (!getenv("ROCKET_EW_NO_MAINZP"))
+      out_offset = (int)lround(z_out - z_main * r);
+
+   if (getenv("ROCKET_EW_DEBUG"))
+      fprintf(stderr, "rocket: ew %ux%ux%u main s=%f z=%d ew s=%f z=%d out s=%f "
+              "z=%d -> S=0x%x M=0x%x shift=%u off=%d\n", w, h, c,
+              operation->input_scale, z_main, operation->add_scale, z_ew,
+              operation->output_scale, z_out, ew_scale, m, out_shift, out_offset);
+
+   uint32_t sptr = rkt_env_u32("ROCKET_SPTR", 0x0000000e);
+   R_DPU(0x4004, sptr);
+   R_RDMA(0x5004, sptr);
+
+   R_DPU(0x400c, 0x00000005);
+   R_DPU(0x4010, 0x00000000);
+   R_DPU(0x4014, 0x00000000);
+   R_DPU(0x4018, out_addr);
+   R_DPU(0x401c, w * h);
+   R_DPU(0x4020, w - 1);
+   R_DPU(0x4024, h - 1);
+   R_DPU(0x4028, 0x00000000);
+   R_DPU(0x402c, c - 1);
+   R_DPU(0x4030, ((c - 1) << 16) | 0x0f00);
+   R_DPU(0x4034, ((h - 1) << 16) | (w - 1));
+   R_DPU(0x4038, 0x00100012);
+   R_DPU(0x403c, 0x00000000);
+   R_DPU(0x4044, 0x00000000);
+   R_DPU(0x4048, 0x80000000);
+   R_DPU(0x404c, 0x7fffffff);
+   R_DPU(0x4050, 0x00000000);
+   R_DPU(0x4058, 0x80000000);
+   R_DPU(0x405c, 0x7fffffff);
+   R_DPU(0x4060, 0x00000903);
+   R_DPU(0x406c, 0x80000000);
+   R_DPU(0x4070, 0x7fffffff);
+   R_DPU(0x4074, 0x80000000);
+   R_DPU(0x4078, 0x7fffffff);
+   R_DPU(0x407c, 0x8002c0c0);
+   R_DPU(0x4080, (uint32_t)(-z_ew));
+   R_DPU(0x4084, (ew_shift << 16) | ew_scale);
+   R_DPU(0x4088, 0x80000000);
+   R_DPU(0x408c, 0x7fffffff);
+   R_DPU(0x4090, 0x00000000);
+   R_DPU(0x4094, 0x00000000);
+   R_DPU(0x409c, 0x00000000);
+   R_DPU(0x40a4, 0x80000000);
+   R_DPU(0x40a8, 0x7fffffff);
+   R_DPU(0x40ac, (uint32_t)out_offset);
+   R_DPU(0x40b0, 0x00010000 | m);
+   R_DPU(0x40b4, out_shift);
+   R_DPU(0x40b8, 0x00000000);
+   R_DPU(0x40bc, 0x00000000);
+   R_DPU(0x40c0, 0x04440000);
+   R_DPU(0x40c8, 0x00000000);
+   R_DPU(0x40cc, 0x00000000);
+   R_DPU(0x40d0, 0x0040ffff);
+   for (uint32_t reg = 0x4100; reg <= 0x4120; reg += 4)
+      R_DPU(reg, 0x00000000);
+   R_DPU(0x4130, 0x00000000);
+   for (uint32_t reg = 0x4140; reg <= 0x4154; reg += 4)
+      R_DPU(reg, 0x00000000);
+   R_DPU(0x4160, 0x00000000);
+   R_DPU(0x4170, 0x00000000);
+   R_DPU(0x4174, 0x00000000);
+   for (uint32_t reg = 0x4184; reg <= 0x4194; reg += 4)
+      R_DPU(reg, 0x00000000);
+
+   R_RDMA(0x500c, w - 1);
+   R_RDMA(0x5010, h - 1);
+   R_RDMA(0x5014, c - 1);
+   R_RDMA(0x5018, main_addr);
+   R_RDMA(0x501c, 0x0000001a);
+   for (uint32_t reg = 0x5020; reg <= 0x5030; reg += 4)
+      R_RDMA(reg, 0x00000000);
+   R_RDMA(0x5034, 0x40000044);
+   R_RDMA(0x5038, ew_addr);
+   R_RDMA(0x5040, w * h);
+   R_RDMA(0x5044, 0x00000009);
+   R_RDMA(0x5048, 0x00000000);
+   R_RDMA(0x504c, 0x00000000);
+   R_RDMA(0x5064, 0x00000000);
+   R_RDMA(0x506c, 0x00000000);
+   R_RDMA(0x5078, 0x00000000);
+   R_RDMA(0x507c, 0x00000000);
+
+   {
+      const char *set = getenv("ROCKET_EW_REG_SET");
+      char *dup = set ? strdup(set) : NULL, *save = NULL, *tok;
+      for (tok = dup ? strtok_r(dup, ",", &save) : NULL; tok;
+           tok = strtok_r(NULL, ",", &save)) {
+         char *eq = strchr(tok, '=');
+         if (!eq)
+            continue;
+         *eq = 0;
+         uint32_t reg = (uint32_t)strtoul(tok, NULL, 0);
+         uint32_t val = (uint32_t)strtoul(eq + 1, NULL, 0);
+         uint32_t tgt = (reg & 0xf000) == 0x4000 ? 0x1001
+                        : (reg & 0xf000) == 0x5000 ? 0x2001 : 0;
+         if (tgt)
+            emit_raw(regs, tgt, reg, val);
+      }
+      free(dup);
+   }
+
+   /* Engage the two units this task uses, at their own OP_EN, the same way
+    * the conv emitter engages its four. */
+   uint32_t uo = rkt_env_u32("ROCKET_EW_OPEN", 0x1d);
+   emit_raw(regs, 0x1001, 0x4008, uo);
+   emit_raw(regs, 0x2001, 0x5008, uo);
+#undef R_DPU
+#undef R_RDMA
+}
+
 void
 rkt_fill_regcmd(struct rkt_ml_subgraph *subgraph,
                 const struct rkt_operation *operation,
                 struct util_dynarray *regs, unsigned task_num)
 {
+   if (operation->soc == RKT_SOC_RK3576 && operation->ew_add) {
+      fill_regcmd_rk3576_ew(subgraph, operation, regs, task_num);
+      return;
+   }
+
    if (operation->soc == RKT_SOC_RK3576) {
       /*
        * RK3576 register map. The 224x224x3 first convolution uses the in_ch<=4
