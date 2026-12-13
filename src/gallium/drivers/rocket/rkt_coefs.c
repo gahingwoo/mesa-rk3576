@@ -261,6 +261,20 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
             group = MIN2(channels, v);
       }
 
+      /*
+       * The last group, when the channel count is not a multiple of the
+       * group, is the one case the vendor files above never had: 32, 128,
+       * 256 and 1024 channels are all whole groups. Round 548 measured it on
+       * MobileNet V2: at 96 channels every channel from 64 up is wrong and at
+       * 144 every channel from 128 up, while 192 is within one everywhere.
+       * Padding the tail to a full group is the guess that produced that.
+       *
+       * ROCKET_DW_TAIL_ALIGN=N lays the last group out with its channel count
+       * rounded up to N instead of to the full group. 64 (the group) is the
+       * old layout and the control.
+       */
+      const char *ta = getenv("ROCKET_DW_TAIL_ALIGN");
+      unsigned tail_align = ta ? (unsigned)strtoul(ta, NULL, 0) : 64;
       unsigned block = DIV_ROUND_UP(group, 2) * 4;
       unsigned gsize = npos * block;
 
@@ -269,11 +283,15 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
             unsigned pos = y * weights_height + x;
 
             for (unsigned c0 = 0; c0 < channels; c0 += group) {
+               unsigned gch = MIN2(group, channels - c0);
+               if (gch < group)
+                  gch = MIN2(group, ALIGN(gch, MAX2(tail_align, 2u)));
+               unsigned gblock = DIV_ROUND_UP(gch, 2) * 4;
                uint8_t *blk =
-                  weights_out + (c0 / group) * gsize + pos * block;
+                  weights_out + (c0 / group) * gsize + pos * gblock;
                unsigned n = 0;
 
-               for (unsigned g = 0; g < DIV_ROUND_UP(group, 2); g++) {
+               for (unsigned g = 0; g < DIV_ROUND_UP(gch, 2); g++) {
                   for (unsigned s = 0; s < 2; s++) {
                      unsigned c = c0 + g * 2 + s;
                      blk[n++] =
