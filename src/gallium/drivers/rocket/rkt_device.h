@@ -60,6 +60,9 @@ struct rkt_screen {
    struct rkt_ml_device ml_device;
 
    enum rkt_soc soc;
+
+   /* The kernel took DRM_ROCKET_SUBMIT_CHAIN_TASKS (cleared on -EINVAL). */
+   bool chain_tasks;
 };
 
 static inline struct rkt_screen *

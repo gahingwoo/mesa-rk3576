@@ -316,6 +316,13 @@ rkt_screen_create(int fd,
    rkt_screen->fd = fd;
    rkt_screen->soc = rkt_detect_soc();
    DBG("SoC: %s\n", rkt_screen->soc == RKT_SOC_RK356X ? "RK356x" : "RK3588");
+   /*
+    * Try chained submission on RK356x (the graph's tasks are linked there);
+    * the first refusal by the kernel turns it off. ROCKET_NO_CHAIN=1 keeps
+    * it off.
+    */
+   rkt_screen->chain_tasks = rkt_screen->soc == RKT_SOC_RK356X &&
+                             !debug_get_bool_option("ROCKET_NO_CHAIN", false);
 
    screen->get_screen_fd = rkt_screen_get_fd;
    screen->destroy = rkt_destroy_screen;

@@ -131,9 +131,16 @@ struct drm_rocket_submit {
 	/** Input: Size in bytes of the structs in the @jobs field. */
 	__u32 job_struct_size;
 
-	/** Reserved, must be zero. */
-	__u64 reserved;
+	/** Input: a mask of DRM_ROCKET_SUBMIT_* flags; the other bits must be zero. */
+	__u64 flags;
 };
+
+/*
+ * The tasks of each job are linked in their register command streams: the
+ * NPU runs them as one chain and interrupts once. Rejected with -EINVAL by
+ * kernels or NPUs without support.
+ */
+#define DRM_ROCKET_SUBMIT_CHAIN_TASKS (1 << 0)
 
 #if defined(__cplusplus)
 }
