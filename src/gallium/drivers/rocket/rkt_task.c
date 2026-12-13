@@ -85,6 +85,14 @@ fill_task(struct rkt_ml_subgraph *subgraph,
 
    task->output_channels_real = operation->output_channels;
    task->output_channels = align(MAX2(operation->output_channels, 32), 32);
+   /*
+    * RK356x pads the output channels to 16, not 32: the vendor rk3566
+    * compiler writes CORE DATAOUT_SIZE_1 and DPU DATA_CUBE_CHANNEL 0xf for
+    * 16 output channels. With 32 the DPU waits for kernels the CORE never
+    * produces and the job never raises its interrupt.
+    */
+   if (rkt_is_rk356x(subgraph) && !operation->depthwise)
+      task->output_channels = align(MAX2(operation->output_channels, 16), 16);
    if (operation->depthwise) {
       if (task->output_channels_real <= 32)
          task->output_channels *= 2;
