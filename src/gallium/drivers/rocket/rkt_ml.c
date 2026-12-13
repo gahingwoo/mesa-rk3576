@@ -76,24 +76,28 @@ rkt_is_depthwise(const struct pipe_ml_operation *poperation)
 }
 
 static unsigned
-calc_raw_input_size(struct rkt_operation *operation)
+calc_raw_input_size(struct rkt_ml_subgraph *subgraph,
+                    struct rkt_operation *operation)
 {
    unsigned input_channels_1 =
       DIV_ROUND_UP(operation->input_channels, FEATURE_ATOMIC_SIZE) * 2;
    unsigned input_channels_2 = FEATURE_ATOMIC_SIZE;
 
-   return operation->input_width * operation->input_height *
+   return rkt_surface_px(subgraph, operation->input_width,
+                         operation->input_height) *
           input_channels_1 * input_channels_2;
 }
 
 static unsigned
-calc_raw_output_size(struct rkt_operation *operation)
+calc_raw_output_size(struct rkt_ml_subgraph *subgraph,
+                     struct rkt_operation *operation)
 {
    unsigned output_channels_1 =
       DIV_ROUND_UP(operation->output_channels, FEATURE_ATOMIC_SIZE) * 2;
    unsigned output_channels_2 = FEATURE_ATOMIC_SIZE;
 
-   return operation->output_width * operation->output_height *
+   return rkt_surface_px(subgraph, operation->output_width,
+                         operation->output_height) *
           output_channels_1 * output_channels_2;
 }
 
@@ -474,11 +478,11 @@ rkt_ml_subgraph_create(struct pipe_ml_device *pdevice,
    util_dynarray_foreach (&subgraph->operations, struct rkt_operation,
                           operation) {
       create_tensor(subgraph, operation->input_index,
-                    calc_raw_input_size(operation));
+                    calc_raw_input_size(subgraph, operation));
 
       if (rkt_get_tensor(subgraph, operation->output_index) == NULL) {
          create_tensor(subgraph, operation->output_index,
-                       calc_raw_output_size(operation));
+                       calc_raw_output_size(subgraph, operation));
       }
    }
 
@@ -559,6 +563,13 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
                            map[n++] = zero_point - 0x80;
                      }
                   }
+               }
+               /* Pad the surface to its stride (RK356x). */
+               for (unsigned p = input_width * input_height;
+                    p < rkt_surface_px(subgraph, input_width, input_height);
+                    p++) {
+                  for (int c = 0; c < FEATURE_ATOMIC_SIZE; c++)
+                     map[n++] = zero_point - 0x80;
                }
             }
          }
@@ -679,8 +690,6 @@ rkt_ml_subgraph_read_outputs(struct pipe_context *pcontext,
          rkt_get_tensor(subgraph, output_idxs[i]);
       struct pipe_transfer *transfer = NULL;
       uint8_t *raw_output;
-      uint8_t(*output_in)[operation->output_height][operation->output_width]
-                         [FEATURE_ATOMIC_SIZE];
       uint8_t(*output_out)[operation->output_width][operation->output_channels];
 
       DBG("Before pipe_buffer_map\n");
@@ -690,18 +699,20 @@ rkt_ml_subgraph_read_outputs(struct pipe_context *pcontext,
 
       DBG("Converting data\n");
 
-      output_in = (void *)raw_output;
       output_out = (void *)outputs[i];
 
       if (DBG_ENABLED(ROCKET_DBG_DUMP_BOS))
          rkt_dump_buffer(raw_output, "output", 0, 0, 0, output_tensor->bo_size);
 
+      unsigned surface_px = rkt_surface_px(subgraph, operation->output_width,
+                                           operation->output_height);
       for (int oc = 0; oc < operation->output_channels; oc++) {
          for (int x = 0; x < operation->output_width; x++) {
             for (int y = 0; y < operation->output_height; y++) {
                unsigned c = oc % FEATURE_ATOMIC_SIZE;
                unsigned g = oc / FEATURE_ATOMIC_SIZE;
-               output_out[y][x][oc] = output_in[g][y][x][c] + 0x80;
+               unsigned px = g * surface_px + y * operation->output_width + x;
+               output_out[y][x][oc] = raw_output[px * FEATURE_ATOMIC_SIZE + c] + 0x80;
             }
          }
       }

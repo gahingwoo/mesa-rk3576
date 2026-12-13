@@ -135,6 +135,20 @@ rkt_is_rk356x(const struct rkt_ml_subgraph *subgraph)
    return rkt_ml_subgraph_screen(subgraph)->soc == RKT_SOC_RK356X;
 }
 
+/*
+ * Pixels between two 16-channel surfaces of a feature map in NPU memory.
+ * The RK356x DPU counts DST_SURF_STRIDE in 32-byte units, and the vendor
+ * rk3566 compiler pads every surface to a multiple of 4 pixels (a 7x7 map
+ * is written and read back with a 52-pixel surface stride); RK3588 packs
+ * the surfaces.
+ */
+static inline unsigned
+rkt_surface_px(const struct rkt_ml_subgraph *subgraph, unsigned width,
+               unsigned height)
+{
+   return rkt_is_rk356x(subgraph) ? align(width * height, 4) : width * height;
+}
+
 /* RK3588: 384 KiB of CBUF, RK3566/RK3568: 256 KiB. Same bank size. */
 static inline unsigned
 rkt_cbuf_banks(const struct rkt_ml_subgraph *subgraph)

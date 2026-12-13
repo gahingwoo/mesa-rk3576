@@ -132,8 +132,8 @@ fill_task(struct rkt_ml_subgraph *subgraph,
     */
    if (rkt_is_rk356x(subgraph) && task->input_channels_real > 1) {
       task->input_line_stride = operation->input_width;
-      task->input_surface_stride =
-         operation->input_width * operation->input_height;
+      task->input_surface_stride = rkt_surface_px(
+         subgraph, operation->input_width, operation->input_height);
    }
 
    int output_line_stride = calc_line_stride(operation->output_width);
@@ -180,12 +180,15 @@ fill_task(struct rkt_ml_subgraph *subgraph,
     * SURFACE_ADD) in 32-byte units, half the RK3588 values: the vendor
     * rk3566 compiler writes out_w * out_h / 2 and out_w * out_h for 8x8,
     * 16x16 and 6x10 outputs, and the RK3568 BSP capture agrees for 40x40.
-    * An odd out_w * out_h has not been checked.
+    * Surfaces are padded to a multiple of 4 pixels (rkt_surface_px): the
+    * vendor writes 0x1a0/0x340 (52 pixels) for 7x7 outputs and reads
+    * the map back in the next layer with a 52-pixel CNA surface stride.
     */
    if (rkt_is_rk356x(subgraph)) {
-      task->output_surface_stride =
-         DIV_ROUND_UP(task->output_surface_stride, 2);
-      task->surfaces_per_row = DIV_ROUND_UP(task->surfaces_per_row, 2);
+      unsigned px = rkt_surface_px(subgraph, operation->output_width,
+                                   operation->output_height);
+      task->output_surface_stride = px / 2;
+      task->surfaces_per_row = operation->depthwise ? px * 2 : px;
    }
 }
 
