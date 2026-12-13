@@ -42,7 +42,13 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
    weights_out = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
 
    unsigned input_channel_groups = WEIGHT_ATOMIC_SIZE;
-   if (rkt_is_depthwise(poperation))
+   /*
+    * Depthwise weights come in groups of 64 channels on RK3588 and of 32
+    * on RK356x ([channels/32][ky][kx][32]): a depthwise model with a
+    * different tap per channel shows the RK3566 reading channel 37 tap 1
+    * where a 64-channel packing put channel 5 tap 5.
+    */
+   if (rkt_is_depthwise(poperation) && !rkt_is_rk356x(subgraph))
       input_channel_groups *= 2;
 
    unsigned input_channels_1 =
