@@ -603,14 +603,15 @@ rkt_ml_operation_supported(struct pipe_context *pcontext,
        */
       /*
        * Round 553 wrote that stage as its own task (fill_regcmd_rk3576_ew),
-       * the way the vendor's toolkit emits it, so the add is accepted again
-       * on the RK3576. ROCKET_RK3576_ADD=0 declines it, the control. The
-       * element-wise task is laid out for the atom surface, so a tensor of
-       * four channels or fewer, which the RK3576 keeps tight, stays on the CPU.
+       * the way the vendor's toolkit emits it. Its element-wise operand is
+       * read and rescaled exactly (rounds 554-557: fitted 0.6385 against
+       * 0.6383), but the main operand never reaches the sum, at every
+       * address, mode word and enable tried (rounds 554-560). Until it does
+       * the add stays on the CPU; ROCKET_RK3576_ADD=1 runs the task.
        */
       if (rkt_screen(pcontext->screen)->soc == RKT_SOC_RK3576) {
          const char *ra = getenv("ROCKET_RK3576_ADD");
-         if ((ra && !strcmp(ra, "0")) ||
+         if (!(ra && !strcmp(ra, "1")) ||
              operation->output_tensors[0]->dims[3] <= 4)
             supported = false;
       }
