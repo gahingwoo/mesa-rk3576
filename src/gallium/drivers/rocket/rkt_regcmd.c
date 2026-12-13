@@ -2062,11 +2062,11 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
  * The arithmetic, read off that stream against the toolkit's own scales and
  * zero points (signed domain, z = zp - 0x80):
  *
- *   acc = (main << 14) + (((ew - z_ew) * S) >> 2),   S = s_ew / s_main * 2^16
+ *   acc = (main << 14) + (((ew - z_ew) * S) >> k),   S = s_ew / s_main * 2^(14+k)
  *   out = ((acc * M) >> (29 - e)) + z_out,           M = s_main / s_out
  *                                                       / 2^e * 2^15
  *
- * 0x4080 carries -z_ew, 0x4084 the 2 and S, 0x40b0 M with bit 16 set as the
+ * 0x4080 carries -z_ew, 0x4084 k and S, 0x40b0 M with bit 16 set as the
  * vendor writes it, 0x40b4 the shift and 0x40ac the output offset. The
  * vendor's output offset is z_out alone; the main operand's own zero point is
  * folded in here as -z_main * s_main / s_out, which the toolkit's stream did
@@ -2092,11 +2092,22 @@ fill_regcmd_rk3576_ew(struct rkt_ml_subgraph *subgraph,
    int z_ew = (int)operation->add_zero_point - 0x80;
    int z_out = (int)operation->output_zero_point - 0x80;
 
+   /*
+    * S is a SIGNED 16 bit field. Round 553 wrote t = 0.687 as 45025 and the
+    * board computed -0.2904 b exactly, which is 45025 - 65536 = -20511 times
+    * the output scale. So S stays below 2^15 and the shift beside it gives
+    * the range back: S = t * 2^(14 + shift), shift 2 as the vendor wrote it
+    * for t below one half, 1 up to one, 0 at one.
+    */
    double t = operation->add_scale / operation->input_scale;
-   uint32_t ew_scale = (uint32_t)lround(t * 65536.0);
-   if (ew_scale > 0xffff)
-      ew_scale = 0xffff;
-   uint32_t ew_shift = rkt_env_u32("ROCKET_EW_SHIFT", 2);
+   uint32_t ew_shift = 2;
+   while (ew_shift > 0 && lround(t * (double)(1u << (14 + ew_shift))) > 0x7fff)
+      ew_shift--;
+   if (getenv("ROCKET_EW_SHIFT"))
+      ew_shift = rkt_env_u32("ROCKET_EW_SHIFT", 2);
+   uint32_t ew_scale = (uint32_t)lround(t * (double)(1u << (14 + ew_shift)));
+   if (ew_scale > 0x7fff)
+      ew_scale = 0x7fff;
 
    double r = operation->input_scale / operation->output_scale;
    int e = 0;
@@ -2192,6 +2203,28 @@ fill_regcmd_rk3576_ew(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x506c, 0x00000000);
    R_RDMA(0x5078, 0x00000000);
    R_RDMA(0x507c, 0x00000000);
+
+   /*
+    * Round 553: with the main operand's address at 0x5018 only, the sum came
+    * back with no trace of the main operand at all (fitted 0.0000 a), while
+    * the element-wise operand at 0x5038 was read exactly. The vendor stream
+    * shows every address as zero, so it does not say where the main one goes.
+    * ROCKET_EW_MAIN_REG="0x5020,0x502c" writes the main address into those
+    * registers too, to find the one the RDMA reads.
+    */
+   {
+      const char *mr = getenv("ROCKET_EW_MAIN_REG");
+      char *dup = mr ? strdup(mr) : NULL, *save = NULL, *tok;
+      for (tok = dup ? strtok_r(dup, ",", &save) : NULL; tok;
+           tok = strtok_r(NULL, ",", &save)) {
+         uint32_t reg = (uint32_t)strtoul(tok, NULL, 0);
+         uint32_t tgt = (reg & 0xf000) == 0x4000 ? 0x1001
+                        : (reg & 0xf000) == 0x5000 ? 0x2001 : 0;
+         if (tgt)
+            emit_raw(regs, tgt, reg, main_addr);
+      }
+      free(dup);
+   }
 
    {
       const char *set = getenv("ROCKET_EW_REG_SET");
