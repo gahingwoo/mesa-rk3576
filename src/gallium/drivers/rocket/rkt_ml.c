@@ -687,6 +687,16 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
                } else if (c2 == 8) {
                   /* An RGB image on RK356x: one 8-byte store per pixel. */
                   uint64_t padw = 0x0101010101010101ull * pad;
+                  if (nc == 3 && input_channels == 3) {
+                     /* RGB: the common case, kept free of inner loops. */
+                     uint64_t base = padw & ~0xffffffull;
+                     uint64_t *d64 = (uint64_t *)dst;
+                     for (unsigned p = 0; p < npx; p++, s += 3)
+                        d64[p] = base | (uint64_t)(s[0] ^ 0x80) |
+                                 (uint64_t)(s[1] ^ 0x80) << 8 |
+                                 (uint64_t)(s[2] ^ 0x80) << 16;
+                     dst += npx * c2;
+                  } else
                   for (unsigned p = 0; p < npx; p++, dst += c2, s += input_channels) {
                      uint64_t v = padw;
                      for (unsigned c = 0; c < nc; c++) {
