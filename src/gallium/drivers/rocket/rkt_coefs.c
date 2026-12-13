@@ -49,16 +49,17 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
       DIV_ROUND_UP(input_channels, input_channel_groups);
    unsigned input_channels_2 = MIN2(input_channels, input_channel_groups);
 
+   /* Kernels per weight atom: 16 on RK356x, 32 on RK3588. */
+   unsigned kg = rkt_weight_kernel_group(subgraph);
+
    unsigned n = 0;
-   for (int oc1 = 0; oc1 < DIV_ROUND_UP(output_channels, WEIGHT_ATOMIC_SIZE);
-        oc1++) {
+   for (int oc1 = 0; oc1 < DIV_ROUND_UP(output_channels, kg); oc1++) {
       for (int ic1 = 0; ic1 < input_channels_1; ic1++) {
          for (int x = 0; x < weights_width; x++) {
             for (int y = 0; y < weights_height; y++) {
-               for (int oc2 = 0; oc2 < MIN2(output_channels, WEIGHT_ATOMIC_SIZE);
-                    oc2++) {
+               for (int oc2 = 0; oc2 < MIN2(output_channels, kg); oc2++) {
                   for (int ic2 = 0; ic2 < input_channels_2; ic2++) {
-                     unsigned oc = oc1 * WEIGHT_ATOMIC_SIZE + oc2;
+                     unsigned oc = oc1 * kg + oc2;
                      unsigned ic = ic1 * input_channel_groups + ic2;
                      if (output_channels_real > 2 &&
                          oc >= align(output_channels_real, 2))

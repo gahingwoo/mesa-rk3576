@@ -149,6 +149,27 @@ rkt_surface_px(const struct rkt_ml_subgraph *subgraph, unsigned width,
    return rkt_is_rk356x(subgraph) ? align(width * height, 4) : width * height;
 }
 
+/*
+ * Channels per surface of a feature map in NPU memory (NC1HWC2's C2): 8 on
+ * RK356x, 16 on RK3588. The register values are the same; only the
+ * memory layout the CPU writes and reads differs.
+ */
+static inline unsigned
+rkt_feature_c2(const struct rkt_ml_subgraph *subgraph)
+{
+   return rkt_is_rk356x(subgraph) ? 8 : FEATURE_ATOMIC_SIZE;
+}
+
+/*
+ * Output channels per weight atom: the RK356x weight layout groups 16
+ * kernels ([kernels/16][channels/32][ky][kx][16][32]), RK3588 32.
+ */
+static inline unsigned
+rkt_weight_kernel_group(const struct rkt_ml_subgraph *subgraph)
+{
+   return rkt_is_rk356x(subgraph) ? 16 : WEIGHT_ATOMIC_SIZE;
+}
+
 /* RK3588: 384 KiB of CBUF, RK3566/RK3568: 256 KiB. Same bank size. */
 static inline unsigned
 rkt_cbuf_banks(const struct rkt_ml_subgraph *subgraph)

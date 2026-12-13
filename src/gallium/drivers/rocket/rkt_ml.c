@@ -551,12 +551,16 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
             }
          } else {
             unsigned n = 0;
-            for (int u = 0; u < DIV_ROUND_UP(input_channels, FEATURE_ATOMIC_SIZE);
-                 u++) {
+            unsigned c2 = rkt_feature_c2(subgraph);
+            /* Channels are padded to 16 on both SoCs, in surfaces of c2. */
+            unsigned surfaces =
+               DIV_ROUND_UP(input_channels, FEATURE_ATOMIC_SIZE) *
+               (FEATURE_ATOMIC_SIZE / c2);
+            for (int u = 0; u < surfaces; u++) {
                for (int x = 0; x < input_width; x++) {
                   for (int y = 0; y < input_height; y++) {
-                     for (int c = 0; c < FEATURE_ATOMIC_SIZE; c++) {
-                        unsigned input_channel = c + u * FEATURE_ATOMIC_SIZE;
+                     for (int c = 0; c < c2; c++) {
+                        unsigned input_channel = c + u * c2;
                         if (input_channel < input_channels)
                            map[n++] = input_in[x][y][input_channel] - 0x80;
                         else
@@ -568,7 +572,7 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
                for (unsigned p = input_width * input_height;
                     p < rkt_surface_px(subgraph, input_width, input_height);
                     p++) {
-                  for (int c = 0; c < FEATURE_ATOMIC_SIZE; c++)
+                  for (int c = 0; c < c2; c++)
                      map[n++] = zero_point - 0x80;
                }
             }
@@ -706,13 +710,14 @@ rkt_ml_subgraph_read_outputs(struct pipe_context *pcontext,
 
       unsigned surface_px = rkt_surface_px(subgraph, operation->output_width,
                                            operation->output_height);
+      unsigned c2 = rkt_feature_c2(subgraph);
       for (int oc = 0; oc < operation->output_channels; oc++) {
          for (int x = 0; x < operation->output_width; x++) {
             for (int y = 0; y < operation->output_height; y++) {
-               unsigned c = oc % FEATURE_ATOMIC_SIZE;
-               unsigned g = oc / FEATURE_ATOMIC_SIZE;
+               unsigned c = oc % c2;
+               unsigned g = oc / c2;
                unsigned px = g * surface_px + y * operation->output_width + x;
-               output_out[y][x][oc] = raw_output[px * FEATURE_ATOMIC_SIZE + c] + 0x80;
+               output_out[y][x][oc] = raw_output[px * c2 + c] + 0x80;
             }
          }
       }
