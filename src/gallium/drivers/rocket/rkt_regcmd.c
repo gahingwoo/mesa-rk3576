@@ -1203,14 +1203,17 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
        * shift to an ABSOLUTE N (small N = max amplify, no negative-wrap risk),
        * to decide whether the zero-rail is a non-zero MAC crushed by requant
        * (output lights up as the shift drops) or a genuine empty MAC (stays out_zp
-       * across the whole sweep). Also prints the computed shift for reference.
+       * across the whole sweep). Prints the computed shift for reference only
+       * when that knob or ROCKET_PRINT_SHIFT is set: an application using the
+       * delegate gets one line per operation on stderr otherwise.
        */
       const char *abs_s = getenv("ROCKET_OUT_SHIFT_ABS");
       uint32_t shift_val =
          abs_s ? (uint32_t)atoi(abs_s) : (shift - 1 + rkt_out_shift_add());
-      fprintf(stderr,
-              "rocket: OUT_CVT computed_shift=%d scale=0x%x -> emitting shift=%u\n",
-              (int)shift - 1, cvt_scale, shift_val);
+      if (abs_s || getenv("ROCKET_PRINT_SHIFT"))
+         fprintf(stderr,
+                 "rocket: OUT_CVT computed_shift=%d scale=0x%x -> emitting shift=%u\n",
+                 (int)shift - 1, cvt_scale, shift_val);
       R_DPU(0x40b4, shift_val); /* OUT_CVT shift (+0x80 de-scale) */
    }
    R_DPU(0x40b8, ow * ((dw ? 4 : 2) * full_oh - win_orows));
