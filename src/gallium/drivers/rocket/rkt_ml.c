@@ -587,6 +587,20 @@ rkt_ml_operation_supported(struct pipe_context *pcontext,
    case PIPE_ML_OPERATION_TYPE_ADD:
       supported = operation->input_tensors[0]->resource == NULL &&
                   operation->input_tensors[1]->resource == NULL;
+      /*
+       * An add is fused into the convolution before it, as the DPU's element
+       * wise stage, and only the RK3588 emitter programs that stage.
+       * fill_regcmd_rk3576_normal() writes none of it, so on the RK3576 the
+       * add was dropped and its output was the convolution's: round 551
+       * measured MobileNet V2's first add equal to op 8's output in every
+       * one of 75264 bytes. Decline it so it runs on the CPU until the
+       * RK3576 element wise stage is written.
+       *
+       * ROCKET_RK3576_ADD=1 accepts it again.
+       */
+      if (rkt_screen(pcontext->screen)->soc == RKT_SOC_RK3576 &&
+          !getenv("ROCKET_RK3576_ADD"))
+         supported = false;
       break;
    default:
       supported = false;
