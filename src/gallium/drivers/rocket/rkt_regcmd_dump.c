@@ -12,7 +12,7 @@
  * (the vendor runtime relocates them at load).
  *
  *   rocket_regcmd_dump [--soc rk3566|rk3588] [--in W,H,C] [--out C]
- *                      [--kernel K] [--stride S] [--pad P]
+ *                      [--kernel K] [--stride S] [--pad P] [--pads T,B,L,R]
  *                      [--zp IN,W,OUT] [--scale IN,W,OUT] [--depthwise]
  */
 
@@ -35,6 +35,8 @@ main(int argc, char **argv)
    struct rkt_operation op = {0};
    unsigned in_w = 8, in_h = 8, in_c = 32, out_c = 32, k = 1, stride = 1;
    unsigned pad = 0, izp = 0, wzp = 128, ozp = 0;
+   unsigned pt = 0, pb = 0, pl = 0, pr = 0;
+   bool has_pads = false;
    float is = 2.0f / 255, ws = (1.0f / 32) / 127, os = 2.0f / 255;
    bool depthwise = false;
 
@@ -60,6 +62,10 @@ main(int argc, char **argv)
          i++;
       } else if (!strcmp(a, "--pad")) {
          pad = atoi(v);
+         i++;
+      } else if (!strcmp(a, "--pads")) {
+         sscanf(v, "%u,%u,%u,%u", &pt, &pb, &pl, &pr);
+         has_pads = true;
          i++;
       } else if (!strcmp(a, "--zp")) {
          sscanf(v, "%u,%u,%u", &izp, &wzp, &ozp);
@@ -87,7 +93,12 @@ main(int argc, char **argv)
    op.weights = &weights.base;
    op.biases = &biases.base;
    op.depthwise = depthwise;
-   op.padding_top = op.padding_bottom = op.padding_left = op.padding_right = pad;
+   if (!has_pads)
+      pt = pb = pl = pr = pad;
+   op.padding_top = pt;
+   op.padding_bottom = pb;
+   op.padding_left = pl;
+   op.padding_right = pr;
    op.stride = stride;
    op.add_tensor = -1;
 
@@ -99,8 +110,8 @@ main(int argc, char **argv)
    op.input_scale = is;
 
    op.output_index = 1;
-   op.output_width = (in_w + 2 * pad - k) / stride + 1;
-   op.output_height = (in_h + 2 * pad - k) / stride + 1;
+   op.output_width = (in_w + pl + pr - k) / stride + 1;
+   op.output_height = (in_h + pt + pb - k) / stride + 1;
    op.output_channels = depthwise ? in_c : out_c;
    op.output_zero_point = ozp;
    op.output_scale = os;
