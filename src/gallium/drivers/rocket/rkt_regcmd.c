@@ -372,9 +372,21 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_DPU_DATA_CUBE_CHANNEL,
         DPU_DATA_CUBE_CHANNEL_ORIG_CHANNEL(task->output_channels_real - 1) |
            DPU_DATA_CUBE_CHANNEL_CHANNEL(task->output_channels - 1));
-   EMIT(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_ALGO(2) | DPU_BS_CFG_BS_ALU_SRC(1) |
-                           DPU_BS_CFG_BS_RELU_BYPASS(1) |
-                           DPU_BS_CFG_BS_MUL_BYPASS(1));
+   if (rk356x) {
+      /*
+       * RK356x: the bias add is ALU_ALGO 0, and bit 3 is set in every
+       * vendor stream (0x148 with the BS multiplier, 0x158 without it in
+       * the RK3568 BSP capture of a TFLite convolution). ALU_ALGO 2, the
+       * RK3588 add, is not what the vendor uses here.
+       */
+      EMIT(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_SRC(1) |
+                              DPU_BS_CFG_BS_RELU_BYPASS(1) |
+                              DPU_BS_CFG_BS_MUL_BYPASS(1) | (1 << 3));
+   } else {
+      EMIT(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_ALGO(2) | DPU_BS_CFG_BS_ALU_SRC(1) |
+                              DPU_BS_CFG_BS_RELU_BYPASS(1) |
+                              DPU_BS_CFG_BS_MUL_BYPASS(1));
+   }
    EMIT(REG_DPU_BS_ALU_CFG, 0);
    EMIT(REG_DPU_BS_MUL_CFG, 0);
    EMIT(REG_DPU_BS_RELUX_CMP_VALUE, 0);
