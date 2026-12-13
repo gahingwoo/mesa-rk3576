@@ -459,9 +459,38 @@ lower_convolution(struct rkt_ml_subgraph *subgraph,
       operation->weights_scale = poperation->conv.weight_tensor->scale;
    }
 
+   /*
+    * The lift, once, for both the coefficient table (A) and the output offset
+    * the emitter writes. Searched only where one multiplier serves every
+    * channel and the generic emitter programs it: not for per-axis weights
+    * whose scales differ, and not for the RK3576 first convolution, whose
+    * emitter scales and shifts differently. Elsewhere it is the output zero
+    * point, as before.
+    */
+   int32_t lift_acc = -1;
+   operation->out_lift = rkt_out_lift(operation->output_zero_point);
+   {
+      const float *ws = poperation->conv.weight_tensor->scales;
+      bool one_scale = true;
+
+      if (ws)
+         for (unsigned c = 1; c < operation->output_channels; c++)
+            if (ws[c] != ws[0])
+               one_scale = false;
+      if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576 &&
+          one_scale &&
+          !(!operation->depthwise && operation->input_channels <= 4))
+         operation->out_lift = rkt_out_lift_search(
+            operation->output_zero_point,
+            (operation->input_scale * operation->weights_scale) /
+               operation->output_scale,
+            &lift_acc);
+   }
+
    operation->weights = rkt_fill_weights(subgraph, poperation);
    operation->biases =
-      rkt_fill_biases(subgraph, poperation, &operation->truncate_bits);
+      rkt_fill_biases(subgraph, poperation, &operation->truncate_bits,
+                      operation->out_lift, lift_acc);
 }
 
 static struct rkt_operation *

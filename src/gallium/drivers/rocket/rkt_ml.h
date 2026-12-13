@@ -7,6 +7,7 @@
 #ifndef RKT_ML_H
 #define RKT_ML_H
 
+#include <math.h>
 #include <stdlib.h>
 #include <util/u_dynarray.h>
 
@@ -100,6 +101,8 @@ struct rkt_operation {
    bool depthwise;
    bool reuse_weights_cbuf;
    unsigned truncate_bits;
+   /* the lift in output counts, chosen by rkt_out_lift_search() */
+   int32_t out_lift;
    bool padding_same;
    unsigned stride;
 
@@ -312,6 +315,95 @@ rkt_out_lift(int32_t output_zero_point)
     * out_zp 0 this returns 0 and there is nothing to round.
     */
    return output_zero_point > 0 ? output_zero_point : 0;
+}
+
+/*
+ * How the 15 bit OUT_CVT multiplier is taken out of the fp32 requant scale;
+ * rkt_regcmd.c's comment above its emitters says why each mode exists.
+ * ROCKET_RN: 0 always rounds up, 1 (the default) to nearest, 2 truncates.
+ */
+static inline unsigned
+rkt_cvt_round(uint32_t scale_bits)
+{
+   const char *v = getenv("ROCKET_RN");
+
+   switch (v ? strtoul(v, NULL, 0) : 1) {
+   case 0:  return 1;
+   case 2:  return 0;
+   default: return (scale_bits >> 8) & 1;
+   }
+}
+
+/*
+ * The multiplier the generic RK3576 emitter actually programs for a requant
+ * scale: the 15 bit OUT_CVT scale (top mantissa bits, rounded by
+ * rkt_cvt_round, the leading one at bit 14) times 2^(exponent - 14). Board
+ * dumps of MobileNet V2's op 2 (r546) match a model built on this value,
+ * a half-up final shift and the lift below, in every one of 200704 bytes.
+ */
+static inline double
+rkt_out_mult(float conv_scale)
+{
+   union { float f; uint32_t u; } b = { .f = conv_scale };
+   int e = (int)((b.u >> 23) & 0xff) - 127;
+   unsigned scale = ((b.u >> 9) & 0x7fff) + rkt_cvt_round(b.u);
+
+   if (scale > 0x7fff) {
+      scale = 1 << 14;
+      e++;
+   }
+   scale |= 1 << 14;
+   return ldexp((double)scale, e - 14);
+}
+
+/*
+ * THE LIFT, CHOSEN SO IT IS (NEARLY) AN EXACT COUNT IN THE ACCUMULATOR.
+ *
+ * The lift goes into A as round(lift / mult), an integer, and the offset takes
+ * exactly `lift` back out. The difference, round(lift / mult) * mult - lift,
+ * is a constant added to every output before the half-up shift: up to half an
+ * accumulator count, i.e. up to mult / 2 output counts. On MobileNet V2's op 2
+ * (lift 129, mult 0.00248) it is -0.00125, and it alone turns 266 of 200704
+ * outputs one count low against the CPU (r546); with no residual the same
+ * operator differs in 8. One count there is fifteen after op 3, whose output
+ * scale is fifteen times finer.
+ *
+ * Any lift >= out_zp clears the floor, so search [out_zp, out_zp + N] for the
+ * one whose residual is smallest, against the multiplier as programmed
+ * (rkt_out_mult). N is ROCKET_LIFT_SEARCH, default 8, 0 for the old lift.
+ * It is kept small on purpose: a larger lift raises (acc + A) * scale, the
+ * product the OUT_CVT forms, by lift / (255 + out_zp) at most (3 percent at
+ * N = 8), and how much headroom that product has above today's is not known.
+ *
+ * Returns the lift; *lift_acc gets the count to add to A, or -1 when the
+ * caller must keep the old round(lift / mult) (any lift or rounding knob set,
+ * or a multiplier that is not one per tensor).
+ */
+static inline int32_t
+rkt_out_lift_search(int32_t output_zero_point, float conv_scale,
+                    int32_t *lift_acc)
+{
+   const char *v = getenv("ROCKET_LIFT_SEARCH");
+   int32_t n = v ? (int32_t)strtol(v, NULL, 0) : 8;
+   int32_t zp = rkt_out_lift(output_zero_point), best = zp, l;
+   double mq = rkt_out_mult(conv_scale), best_r = 1e30;
+
+   *lift_acc = -1;
+   if (n <= 0 || zp <= 0 || !(mq > 0.0) || getenv("ROCKET_NO_LIFT") ||
+       getenv("ROCKET_LIFT") || getenv("ROCKET_ROUND") ||
+       getenv("ROCKET_OUT_SHIFT_ABS") || getenv("ROCKET_ABIAS"))
+      return zp;
+   for (l = zp; l <= zp + n; l++) {
+      double a = floor(l / mq + 0.5);
+      double r = fabs(a * mq - l);
+
+      if (r < best_r && a < 2147483647.0) {
+         best_r = r;
+         best = l;
+         *lift_acc = (int32_t)a;
+      }
+   }
+   return best;
 }
 
 /*

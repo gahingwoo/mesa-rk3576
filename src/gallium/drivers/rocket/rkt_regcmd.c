@@ -72,15 +72,7 @@ rkt_env_i32(const char *name, int def)
  *   1, the default   round to nearest
  *   2                truncate
  */
-static unsigned
-rkt_cvt_round(uint32_t scale_bits)
-{
-   switch (rkt_env_u32("ROCKET_RN", 1)) {
-   case 0:  return 1;
-   case 2:  return 0;
-   default: return (scale_bits >> 8) & 1;
-   }
-}
+/* rkt_cvt_round() is in rkt_ml.h, shared with rkt_out_mult(). */
 
 static void
 emit_raw(struct util_dynarray *regs, uint32_t target, uint32_t reg,
@@ -402,7 +394,7 @@ fill_first_regcmd_rk3576_firstconv(struct rkt_ml_subgraph *subgraph,
       if (fc_scale < (1 << 14))
          fc_scale |= (1 << 14);
       int32_t fc_off = (int32_t)task->output_zero_point - 0x80 -
-                       rkt_out_lift(task->output_zero_point);
+                       operation->out_lift;
 
       /*
        * ROCKET_FC_CVT_DOWN, the same trade the generic path makes.
@@ -702,7 +694,7 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    if (cvt_scale < (1 << 14))
       cvt_scale |= (1 << 14);
    int32_t out_offset = (int32_t)task->output_zero_point - 0x80 -
-                        rkt_out_lift(task->output_zero_point);
+                        operation->out_lift;
    /*
     * ROCKET_CVT_DOWN=T: the OUT_CVT does (temp * cvt_scale) >> shift in (apparently)
     * signed int32; with cvt_scale ~2^15 and the relu'd accumulator up to ~2^18 the

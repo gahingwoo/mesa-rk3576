@@ -17,7 +17,7 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
 struct pipe_resource *
 rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 const struct pipe_ml_operation *poperation,
-                unsigned *truncate_bits);
+                unsigned *truncate_bits, int32_t lift, int32_t lift_acc);
 
 /*
  * Bytes of the per-channel coefficient table that sits at the start of the

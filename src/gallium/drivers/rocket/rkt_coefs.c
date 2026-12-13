@@ -727,7 +727,7 @@ calculate_weight_sum(const struct pipe_ml_operation *poperation, unsigned oc,
 struct pipe_resource *
 rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 const struct pipe_ml_operation *poperation,
-                unsigned *truncate_bits)
+                unsigned *truncate_bits, int32_t lift_out, int32_t lift_acc)
 {
    struct pipe_context *pcontext = subgraph->base.context;
    unsigned output_channels = poperation->output_tensors[0]->dims[3];
@@ -1007,8 +1007,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                                    : poperation->conv.weight_tensor->scale;
                   float out_sc = poperation->output_tensors[0]->scale;
                   float mult = in_sc * wt_sc / out_sc;
-                  float lift = (float)rkt_out_lift(
-                     poperation->output_tensors[0]->zero_point);
+                  float lift = (float)lift_out;
                   /*
                    * The offset takes the LIFT back out and knows nothing about
                    * the rounding term, which is the point: one is compensated
@@ -1016,7 +1015,9 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                    */
                   float bias = lift + rkt_out_round();
 
-                  if (mult > 0.0f && bias != 0.0f)
+                  if (lift_acc >= 0)
+                     a += lift_acc;   /* rkt_out_lift_search: no knob set */
+                  else if (mult > 0.0f && bias != 0.0f)
                      a += (int64_t)(bias / mult + (bias > 0 ? 0.5f : -0.5f));
                   a += rkt_a_bias();
                }
@@ -1132,8 +1133,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 * agree, 128 is right and 0 reproduces today's floor; if they do
                 * not, the response across a sweep says by how much.
                 */
-               float lift = (float)rkt_out_lift(
-                  poperation->output_tensors[0]->zero_point);
+               float lift = (float)lift_out;
                /*
                 * The offset takes the LIFT back out and knows nothing about
                 * the rounding term, which is the point: one is compensated and
@@ -1141,7 +1141,9 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 */
                float bias = lift + rkt_out_round();
 
-               if (mult > 0.0f && bias != 0.0f)
+               if (lift_acc >= 0)
+                  *A += lift_acc;   /* rkt_out_lift_search: no knob set */
+               else if (mult > 0.0f && bias != 0.0f)
                   *A += (int32_t)(bias / mult + (bias > 0 ? 0.5f : -0.5f));
                *A += rkt_a_bias();
             }
