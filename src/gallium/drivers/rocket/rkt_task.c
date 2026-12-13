@@ -369,6 +369,15 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
          calc_line_stride(operation->input_width) * cur_task->top_slice;
       cur_task->output_offset =
          calc_line_stride(operation->output_width) * output_height_processed;
+      /* RK356x surfaces hold 8 channels: a line is width * 8 bytes. */
+      if (rkt_is_rk356x(subgraph)) {
+         cur_task->input_offset = operation->input_width *
+                                  rkt_feature_c2(subgraph) *
+                                  cur_task->top_slice;
+         cur_task->output_offset = operation->output_width *
+                                   rkt_feature_c2(subgraph) *
+                                   output_height_processed;
+      }
 
       cur_task->input_banks = available_input_banks;
       cur_task->weights_banks = available_weights_banks;
