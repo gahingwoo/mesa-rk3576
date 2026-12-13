@@ -138,6 +138,9 @@ struct rkt_operation {
     * element-wise RDMA reads and rescales into it.
     */
    bool ew_add;
+   /* The same add fused as the element-wise stage of an identity 1x1 conv
+    * over the main operand (see lower_add_rk3576()). */
+   bool ew_fused;
    uint8_t add_zero_point;
    float add_scale;
 

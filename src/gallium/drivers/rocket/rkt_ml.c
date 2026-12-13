@@ -501,7 +501,8 @@ find_first_consumer(struct rkt_ml_subgraph *subgraph, unsigned tensor_index)
    util_dynarray_foreach (&subgraph->operations, struct rkt_operation,
                           operation) {
       if (operation->input_index == tensor_index ||
-          (operation->ew_add && operation->add_tensor == (int)tensor_index))
+          ((operation->ew_add || operation->ew_fused) &&
+           operation->add_tensor == (int)tensor_index))
          return operation;
    }
 
@@ -623,6 +624,81 @@ rkt_ml_operation_supported(struct pipe_context *pcontext,
    return supported;
 }
 
+/*
+ * The RK3576 add as an identity 1x1 convolution over the main operand, with
+ * the other operand brought in by the DPU's element-wise stage.
+ *
+ * Rounds 553-560 ran the add as its own DPU/RDMA task, the way the vendor's
+ * toolkit emits it, and read the element-wise operand exactly but never the
+ * main one: on this stack the MRDMA does not deliver it. The conv path's main
+ * data, CORE into DPU, is what every layer already uses. So the main operand
+ * goes through a 1x1 conv whose weights are the identity at weight scale 1
+ * and zero bias, which leaves the accumulator in units of the main operand's
+ * scale, and the element-wise stage adds the other operand converted to those
+ * units before the output conversion the conv already does.
+ */
+static void
+lower_add_rk3576(struct rkt_ml_subgraph *subgraph,
+                 const struct pipe_ml_operation *padd,
+                 struct rkt_operation *operation)
+{
+   struct pipe_context *pcontext = subgraph->base.context;
+   struct pipe_tensor *t0 = padd->input_tensors[0];
+   struct pipe_tensor *t1 = padd->input_tensors[1];
+   bool swap = t1->scale > t0->scale;
+   if (getenv("ROCKET_EW_SWAP"))
+      swap = !swap;
+   struct pipe_tensor *tm = swap ? t1 : t0;
+   struct pipe_tensor *te = swap ? t0 : t1;
+   unsigned c = tm->dims[3];
+
+   struct pipe_tensor wt = {0}, bt = {0};
+   wt.dims[0] = c; wt.dims[1] = 1; wt.dims[2] = 1; wt.dims[3] = c;
+   wt.scale = 1.0f;
+   wt.zero_point = 0x80;
+   wt.resource = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT, c * c);
+   uint8_t *w = malloc(c * c);
+   memset(w, 0x80, c * c);
+   for (unsigned i = 0; i < c; i++)
+      w[i * c + i] = 0x81;
+   pipe_buffer_write(pcontext, wt.resource, 0, c * c, w);
+   free(w);
+
+   bt.dims[0] = c;
+   bt.scale = tm->scale;
+   bt.resource = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT, c * 4);
+   int32_t *b = calloc(c, 4);
+   pipe_buffer_write(pcontext, bt.resource, 0, c * 4, b);
+   free(b);
+
+   struct pipe_tensor *ins[1] = { tm };
+   struct pipe_tensor *outs[1] = { padd->output_tensors[0] };
+   struct pipe_ml_operation conv = {0};
+   conv.type = PIPE_ML_OPERATION_TYPE_CONVOLUTION;
+   conv.input_tensors = ins;
+   conv.input_count = 1;
+   conv.output_tensors = outs;
+   conv.output_count = 1;
+   conv.conv.weight_tensor = &wt;
+   conv.conv.bias_tensor = &bt;
+   conv.conv.stride_x = 1;
+   conv.conv.stride_y = 1;
+   conv.conv.padding_same = true;
+   conv.conv.pointwise = true;
+   conv.conv.dilation_width_factor = 1;
+   conv.conv.dilation_height_factor = 1;
+
+   lower_convolution(subgraph, &conv, operation);
+
+   pipe_resource_reference(&wt.resource, NULL);
+   pipe_resource_reference(&bt.resource, NULL);
+
+   operation->ew_fused = true;
+   operation->add_tensor = te->index;
+   operation->add_zero_point = te->zero_point;
+   operation->add_scale = te->scale;
+}
+
 struct pipe_ml_subgraph *
 rkt_ml_subgraph_create(struct pipe_context *pcontext,
                        const struct pipe_ml_operation *poperations,
@@ -654,9 +730,16 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
                               operation);
          break;
       case PIPE_ML_OPERATION_TYPE_ADD:
+         if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576 &&
+             !getenv("ROCKET_EW_STANDALONE")) {
+            lower_add_rk3576(subgraph, &poperations[i], &operation);
+            util_dynarray_append(&subgraph->operations, struct rkt_operation,
+                                 operation);
+            break;
+         }
          if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576) {
             /*
-             * Its own task: the RK3576 conv emitter has no element-wise stage
+             * ROCKET_EW_STANDALONE=1: its own task: the RK3576 conv emitter has no element-wise stage
              * to fuse into. The operand with the smaller scale goes through
              * the element-wise conversion, so its multiplier relative to the
              * main operand is at most one. ROCKET_EW_SWAP=1 swaps them.
@@ -749,7 +832,7 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
       }
 
       create_tensor(subgraph, operation->input_index, input_size);
-      if (operation->ew_add)
+      if (operation->ew_add || operation->ew_fused)
          create_tensor(subgraph, operation->add_tensor, input_size);
    }
 

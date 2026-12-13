@@ -1297,6 +1297,44 @@ fill_regcmd_rk3576_normal(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x507c, 0x00000000);
 
    /*
+    * The add fused into this conv (lower_add_rk3576): the element-wise
+    * stage adds the other operand, read by the ERDMA and converted to the
+    * accumulator's units, before the output conversion. The words are the
+    * vendor's element-wise ones (vendor-capture/ew); the conversion is the
+    * one rounds 554-557 measured exact on the ERDMA side:
+    *
+    *   ew_acc = ((ew - z_ew) * S) >> k,   S = s_ew / s_acc * 2^k,
+    *
+    * with s_acc = s_in * s_w, k the largest that keeps S in 15 bits (S is
+    * signed 16). The row windows offset the operand exactly as they offset
+    * the output. ROCKET_EWF_KADJ adds to k (a power-of-two check on s_acc).
+    */
+   if (operation->ew_fused) {
+      uint32_t ew_addr =
+         rkt_get_tensor(subgraph, operation->add_tensor)->phys_addr +
+         task->output_offset;
+      int z_ew = (int)operation->add_zero_point - 0x80;
+      double t = operation->add_scale /
+                 ((double)task->input_scale * task->weights_scale);
+      int k = 31;
+      while (k > 0 && lround(t * ldexp(1.0, k)) > 0x7fff)
+         k--;
+      uint32_t S = (uint32_t)lround(t * ldexp(1.0, k));
+      if (S > 0x7fff)
+         S = 0x7fff;
+      k += rkt_env_i32("ROCKET_EWF_KADJ", 0);
+      if (getenv("ROCKET_EW_DEBUG"))
+         fprintf(stderr, "rocket: ewf task %u t=%f S=0x%x k=%d z_ew=%d\n",
+                 task_num, t, S, k, z_ew);
+      R_DPU(0x407c, rkt_env_u32("ROCKET_EWF_CFG", 0x8002c0c0));
+      R_DPU(0x4080, (uint32_t)(-z_ew));
+      R_DPU(0x4084, ((uint32_t)k << 16) | S);
+      R_RDMA(0x5034, 0x40000044);
+      R_RDMA(0x5038, ew_addr);
+      R_RDMA(0x5040, ow * full_oh);
+   }
+
+   /*
     * ROCKET_REG_SET, a general late override: "0x4060=0x902,0x40d0=0x40ffff".
     *
     * Emitted AFTER everything else, so the last write wins and any register in
