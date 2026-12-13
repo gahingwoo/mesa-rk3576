@@ -537,13 +537,16 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_DPU_RDMA_RDMA_BS_BASE_ADDR,
         rkt_resource(operation->biases)->phys_addr);
    /*
-    * The vendor rk3566 compiler writes out_c - 1 to 0x5024, next to the BS
-    * base, in every convolution (0x1f, 0x3f, 0x2f for 32, 64, 48 output
-    * channels), the same value as CORE DATAOUT_SIZE_1. RK3588 has no
-    * register there. Presumably the BS fetch length; not confirmed.
+    * RK356x 0x5024, next to the BS base (no RK3588 register there), is
+    * the BS fetch length in 8-byte units minus one: the vendor
+    * compiler's BS entries are 8 bytes per channel (bias and multiplier,
+    * BRDMA_CFG 0xe), hence out_c - 1 there; the RK3568 BSP capture of a
+    * TFLite convolution fetches only the 32-bit bias (BRDMA_CFG 2, as
+    * here) and writes 0x3f for 128 channels.
     */
    if (rk356x)
-      emit_raw(regs, DPU_RDMA | 0x1, 0x5024, task->output_channels - 1);
+      emit_raw(regs, DPU_RDMA | 0x1, 0x5024,
+               DIV_ROUND_UP(task->output_channels * 4, 8) - 1);
    /*
     * RK356x: the vendor writes NRDMA_CFG = 1 and zeroes 0x5030 and 0x503c
     * (no RK3588 register there) in every convolution.
