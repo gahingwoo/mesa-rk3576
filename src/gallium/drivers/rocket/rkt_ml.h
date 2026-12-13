@@ -161,6 +161,20 @@ rkt_feature_c2(const struct rkt_ml_subgraph *subgraph)
 }
 
 /*
+ * Input channels as the CNA is told about them: padded to 16, except on
+ * RK356x where an input of 2 to 8 channels (an RGB image) is padded only
+ * to 8, one 8-channel surface, as the vendor rk3566 compiler does
+ * (DATA_SIZE1 = 0x20008 for a 3-channel input).
+ */
+static inline unsigned
+rkt_align_input_channels(const struct rkt_ml_subgraph *subgraph, unsigned c)
+{
+   if (rkt_is_rk356x(subgraph) && c > 1 && c <= 8)
+      return 8;
+   return align(MAX2(c, FEATURE_ATOMIC_SIZE), FEATURE_ATOMIC_SIZE);
+}
+
+/*
  * Output channels per weight atom: the RK356x weight layout groups 16
  * kernels ([kernels/16][channels/32][ky][kx][16][32]), RK3588 32.
  */

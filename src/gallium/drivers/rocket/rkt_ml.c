@@ -561,9 +561,8 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
             unsigned c2 = rkt_feature_c2(subgraph);
             unsigned npx = input_width * input_height;
             unsigned spx = rkt_surface_px(subgraph, input_width, input_height);
-            unsigned surfaces =
-               DIV_ROUND_UP(input_channels, FEATURE_ATOMIC_SIZE) *
-               (FEATURE_ATOMIC_SIZE / c2);
+            unsigned surfaces = DIV_ROUND_UP(
+               rkt_align_input_channels(subgraph, input_channels), c2);
             uint8_t pad = zero_point - 0x80;
 
             for (unsigned u = 0; u < surfaces; u++) {
