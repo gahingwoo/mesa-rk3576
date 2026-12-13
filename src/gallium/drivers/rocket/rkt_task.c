@@ -313,9 +313,16 @@ rkt_split_tasks(struct rkt_ml_subgraph *subgraph,
     * wide layers only ever worked because this path capped them by accident.
     *
     * ROCKET_CBUF_ENTRIES overrides the budget.
+    *
+    * Five banks is too many at 96 channels. Round 549 measured MobileNet V2's
+    * op 5, a 1x1 conv over 56x56x96: 2352 entries, under the budget, so one
+    * task, and 0 of 75264 outputs right. With the budget at 2304 or 2048 it
+    * splits into row windows and comes back within one; MobileNet V1 is
+    * unchanged at either. So the capacity is not one number of entries, and
+    * 4.5 banks is the largest budget measured right at 64 and 96 channels.
     */
    unsigned usable_entries =
-      rkt_env_u32("ROCKET_CBUF_ENTRIES", 5 * operation->cbuf_entries_per_bank);
+      rkt_env_u32("ROCKET_CBUF_ENTRIES", 9 * operation->cbuf_entries_per_bank / 2);
    bool over_budget = entries_per_slice * operation->input_height > usable_entries;
 
    if (operation->soc == RKT_SOC_RK3576 && operation->input_channels > 4 &&

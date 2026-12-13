@@ -1,0 +1,32 @@
+name: teflon-arm64
+on:
+  push:
+    branches: ['rk3576-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build bison flex pkg-config libdrm-dev python3-mako python3-yaml glslang-tools
+          pip3 install --user --break-system-packages 'meson==1.11.1' pycparser packaging
+      - name: build
+        run: |
+          export PATH=$HOME/.local/bin:$PATH
+          meson setup build -Dbuildtype=release -Db_ndebug=true -Dgallium-drivers=rocket \
+            -Dteflon=true -Dvulkan-drivers= -Dplatforms= -Dopengl=false -Dglx=disabled \
+            -Degl=disabled -Dgbm=disabled -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled \
+            -Dexpat=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled \
+            -Dxmlconfig=disabled -Dzstd=disabled
+          ninja -C build src/gallium/targets/teflon/libteflon.so
+          cp build/src/gallium/targets/teflon/libteflon.so libteflon-rk3576.so
+          sha256sum libteflon-rk3576.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libteflon-rk3576-${{ github.sha }}
+          path: libteflon-rk3576.so
