@@ -84,6 +84,16 @@ calc_raw_input_size(struct rkt_ml_subgraph *subgraph,
       DIV_ROUND_UP(operation->input_channels, FEATURE_ATOMIC_SIZE) * 2;
    unsigned input_channels_2 = FEATURE_ATOMIC_SIZE;
 
+   /*
+    * RK356x: exactly the padded surfaces. The doubled RK3588 size cost
+    * a 1.6 MiB input buffer for a 224x224 RGB image, all of it cache
+    * maintained on every inference.
+    */
+   if (rkt_is_rk356x(subgraph))
+      return rkt_surface_px(subgraph, operation->input_width,
+                            operation->input_height) *
+             rkt_align_input_channels(subgraph, operation->input_channels);
+
    return rkt_surface_px(subgraph, operation->input_width,
                          operation->input_height) *
           input_channels_1 * input_channels_2;
@@ -96,6 +106,11 @@ calc_raw_output_size(struct rkt_ml_subgraph *subgraph,
    unsigned output_channels_1 =
       DIV_ROUND_UP(operation->output_channels, FEATURE_ATOMIC_SIZE) * 2;
    unsigned output_channels_2 = FEATURE_ATOMIC_SIZE;
+
+   if (rkt_is_rk356x(subgraph))
+      return rkt_surface_px(subgraph, operation->output_width,
+                            operation->output_height) *
+             align(MAX2(operation->output_channels, 16), 16);
 
    return rkt_surface_px(subgraph, operation->output_width,
                          operation->output_height) *
@@ -581,6 +596,17 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
                   for (unsigned p = 0; p < npx; p++, dst += c2, s += input_channels)
                      for (unsigned c = 0; c < c2; c++)
                         dst[c] = s[c] ^ 0x80;
+               } else if (c2 == 8) {
+                  /* An RGB image on RK356x: one 8-byte store per pixel. */
+                  uint64_t padw = 0x0101010101010101ull * pad;
+                  for (unsigned p = 0; p < npx; p++, dst += c2, s += input_channels) {
+                     uint64_t v = padw;
+                     for (unsigned c = 0; c < nc; c++) {
+                        v &= ~(0xffull << (8 * c));
+                        v |= (uint64_t)(s[c] ^ 0x80) << (8 * c);
+                     }
+                     memcpy(dst, &v, 8);
+                  }
                } else {
                   for (unsigned p = 0; p < npx; p++, dst += c2, s += input_channels) {
                      for (unsigned c = 0; c < nc; c++)
