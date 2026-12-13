@@ -8,6 +8,7 @@
 #include "util/u_dynarray.h"
 #include "util/u_inlines.h"
 
+#include <string.h>
 #include <xf86drm.h>
 
 #include "drm-uapi/rocket_accel.h"
@@ -550,31 +551,45 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
                }
             }
          } else {
-            unsigned n = 0;
+            /*
+             * NHWC uint8 to the NPU's int8 surfaces of c2 channels. The
+             * pixels go in the order the old per-element loop wrote them,
+             * which is the flat NHWC pixel index. Channels are padded to 16
+             * (two 8-channel surfaces on RK356x), surfaces to their stride.
+             */
+            const uint8_t *src = inputs[i];
             unsigned c2 = rkt_feature_c2(subgraph);
-            /* Channels are padded to 16 on both SoCs, in surfaces of c2. */
+            unsigned npx = input_width * input_height;
+            unsigned spx = rkt_surface_px(subgraph, input_width, input_height);
             unsigned surfaces =
                DIV_ROUND_UP(input_channels, FEATURE_ATOMIC_SIZE) *
                (FEATURE_ATOMIC_SIZE / c2);
-            for (int u = 0; u < surfaces; u++) {
-               for (int x = 0; x < input_width; x++) {
-                  for (int y = 0; y < input_height; y++) {
-                     for (int c = 0; c < c2; c++) {
-                        unsigned input_channel = c + u * c2;
-                        if (input_channel < input_channels)
-                           map[n++] = input_in[x][y][input_channel] - 0x80;
-                        else
-                           map[n++] = zero_point - 0x80;
-                     }
+            uint8_t pad = zero_point - 0x80;
+
+            for (unsigned u = 0; u < surfaces; u++) {
+               uint8_t *dst = map + u * spx * c2;
+               unsigned c0 = u * c2;
+               unsigned nc = c0 >= input_channels ? 0
+                                                  : MIN2(c2, input_channels - c0);
+
+               if (nc == 0) {
+                  memset(dst, pad, spx * c2);
+                  continue;
+               }
+
+               const uint8_t *s = src + c0;
+               if (nc == c2) {
+                  for (unsigned p = 0; p < npx; p++, dst += c2, s += input_channels)
+                     for (unsigned c = 0; c < c2; c++)
+                        dst[c] = s[c] ^ 0x80;
+               } else {
+                  for (unsigned p = 0; p < npx; p++, dst += c2, s += input_channels) {
+                     for (unsigned c = 0; c < nc; c++)
+                        dst[c] = s[c] ^ 0x80;
+                     memset(dst + nc, pad, c2 - nc);
                   }
                }
-               /* Pad the surface to its stride (RK356x). */
-               for (unsigned p = input_width * input_height;
-                    p < rkt_surface_px(subgraph, input_width, input_height);
-                    p++) {
-                  for (int c = 0; c < c2; c++)
-                     map[n++] = zero_point - 0x80;
-               }
+               memset(dst, pad, (spx - npx) * c2);
             }
          }
 
