@@ -177,6 +177,16 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
    else
       *truncate_bits = 0;
 
+   /*
+    * RK356x: no vendor rk3566 stream writes CORE CLIP_TRUNCATE (all 27
+    * MobileNetV1 conv layers swept), and the MobileNet layers that get
+    * truncate_bits = 1 from the RK3588 list above come out wrong on the
+    * RK3566 while the same shapes without it are exact. Do not truncate
+    * there unless the accumulator check below requires it.
+    */
+   if (rkt_is_rk356x(subgraph))
+      *truncate_bits = 0;
+
    int32_t max_bias = 0;
    int32_t max_corr = 0;
    unsigned max_num_bits = 0;
