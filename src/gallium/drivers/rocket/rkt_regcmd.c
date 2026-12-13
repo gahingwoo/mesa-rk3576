@@ -98,9 +98,23 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
               DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
       EMIT(REG_CNA_CONV_CON1, con1);
    }
-   EMIT(REG_CNA_CONV_CON2,
-        CNA_CONV_CON2_FEATURE_GRAINS(
-           50 + task->stride_y + 1)); /* Magic: Seems to pass the most tests */
+   if (rk356x) {
+      /*
+       * RK356x: FEATURE_GRAINS is the number of input rows the CNA keeps
+       * for (n - 1) output rows, n - 1 being the fewest rows of more than
+       * 16 output pixels: (16 / out_w + 1) * stride + kernel_h. This gives
+       * the vendor rk3566 compiler's value in all 36 convolutions swept
+       * (1x1 to 7x7, stride 1 and 2, widths 7 to 112, depthwise too). The
+       * RK3588 value of about 53 rows does not fit the RK356x CBUF.
+       */
+      unsigned grains = (16 / task->output_width + 1) * task->stride_y +
+                        task->weights_height;
+      EMIT(REG_CNA_CONV_CON2, CNA_CONV_CON2_FEATURE_GRAINS(grains));
+   } else {
+      EMIT(REG_CNA_CONV_CON2,
+           CNA_CONV_CON2_FEATURE_GRAINS(
+              50 + task->stride_y + 1)); /* Magic: Seems to pass the most tests */
+   }
    EMIT(REG_CNA_CONV_CON3, CNA_CONV_CON3_CONV_X_STRIDE(task->stride_x) |
                               CNA_CONV_CON3_CONV_Y_STRIDE(task->stride_y));
    /* CONV_CON4 (RGB_BYTELENGTH in the RK3568 TRM): 0 in every vendor
