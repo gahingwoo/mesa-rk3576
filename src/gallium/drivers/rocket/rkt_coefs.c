@@ -269,12 +269,17 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
        * 144 every channel from 128 up, while 192 is within one everywhere.
        * Padding the tail to a full group is the guess that produced that.
        *
-       * ROCKET_DW_TAIL_ALIGN=N lays the last group out with its channel count
-       * rounded up to N instead of to the full group. 64 (the group) is the
-       * old layout and the control.
+       * The last group is laid out with its channel count rounded up to the
+       * feature atom, 16, not to the full group. Round 549, MobileNet V2 ops
+       * 4, 7 and 11 alone: 99.1%, 92.4% and 98.7% equal, largest difference
+       * 1, against 76.6%, 85.0% and 90.0% at 255 with the full group. 32
+       * fixes 96 channels (a tail of 32) and not 144 (a tail of 16).
+       *
+       * ROCKET_DW_TAIL_ALIGN=N rounds to N instead; 64 is the old layout and
+       * the control.
        */
       const char *ta = getenv("ROCKET_DW_TAIL_ALIGN");
-      unsigned tail_align = ta ? (unsigned)strtoul(ta, NULL, 0) : 64;
+      unsigned tail_align = ta ? (unsigned)strtoul(ta, NULL, 0) : 16;
       unsigned block = DIV_ROUND_UP(group, 2) * 4;
       unsigned gsize = npos * block;
 
@@ -691,7 +696,7 @@ calculate_bias_correction(struct rkt_ml_subgraph *subgraph,
 /* Sum over the kernel of (weight - weight_zero_point), per output channel. */
 static int32_t
 calculate_weight_sum(const struct pipe_ml_operation *poperation, unsigned oc,
-                     void *map)
+                     void *map, bool from_npu)
 {
    unsigned input_channels = poperation->input_tensors[0]->dims[3];
    unsigned weights_width = poperation->conv.weight_tensor->dims[1];
@@ -731,8 +736,22 @@ calculate_weight_sum(const struct pipe_ml_operation *poperation, unsigned oc,
        *
        * ROCKET_NO_ICPAD_SUM drops the term.
        */
+      /*
+       * The term is right for what the input converter writes into the pad
+       * channels, zero_point - 0x80, and wrong for what an NPU layer before
+       * this one leaves there: the DPU is told the real channel count and
+       * writes nothing past it. Round 550 measured MobileNet V2's op 6, a 1x1
+       * conv over op 5's 24 channels: alone on op 5's bytes it is within one
+       * of the CPU, chained to op 5 it is 27% equal with a largest difference
+       * of 54, and chained without this term 99.9% within 5. So the term
+       * belongs to the converter, not to the layer.
+       *
+       * ROCKET_ICPAD_SUM_ALWAYS=1 applies it to every input again, the
+       * control.
+       */
       if (weights_width == 1 && weights_height == 1 &&
-          !getenv("ROCKET_NO_ICPAD_SUM")) {
+          !getenv("ROCKET_NO_ICPAD_SUM") &&
+          (!from_npu || getenv("ROCKET_ICPAD_SUM_ALWAYS"))) {
          unsigned padded = rkt_pw_ic_padded(input_channels);
 
          sum += (int32_t)(padded - input_channels) *
@@ -758,6 +777,13 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
       pipe_buffer_map(pcontext, poperation->conv.weight_tensor->resource,
                       PIPE_MAP_READ, &transfer_weights);
    struct pipe_resource *rsc;
+   /* Is this layer's input written by an NPU layer before it, rather than by
+    * the input converter? See the pad term in calculate_weight_sum(). */
+   bool from_npu = false;
+   util_dynarray_foreach (&subgraph->operations, struct rkt_operation, op) {
+      if (op->output_index == poperation->input_tensors[0]->index)
+         from_npu = true;
+   }
    uint32_t *biases;
 
    /*
@@ -993,7 +1019,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
             const char *dwc = getenv("ROCKET_DW_C_VALUE");
 
             for (unsigned oc = 0; oc < output_channels; oc++) {
-               int32_t sw = calculate_weight_sum(poperation, oc, weights);
+               int32_t sw = calculate_weight_sum(poperation, oc, weights, from_npu);
                unsigned g = oc / 8, i = oc % 8;
                int32_t *A = (int32_t *)(b8 + g * 48 + i * 4);
                int16_t *C = (int16_t *)(b8 + g * 48 + 32 + i * 2);
@@ -1076,7 +1102,7 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
          }
 
          for (unsigned oc = 0; oc < output_channels; oc++) {
-            int32_t sw = calculate_weight_sum(poperation, oc, weights);
+            int32_t sw = calculate_weight_sum(poperation, oc, weights, from_npu);
             unsigned g = oc / 8, i = oc % 8;
             int32_t *A = (int32_t *)(b8 + g * 64 + i * 4);
             int16_t *B = (int16_t *)(b8 + g * 64 + 32 + i * 2);
