@@ -401,7 +401,13 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
                                  DPU_BS_OW_CFG_SIZE_E_0(1));
    }
 
-   EMIT(REG_DPU_BS_OW_OP, DPU_BS_OW_OP_OW_OP(0x80 - weights_zero_point));
+   if (rk356x) {
+      /* The RK3568 BSP capture writes the operand sign-extended to 32 bits. */
+      emit_raw(regs, DPU | 0x1, REG_DPU_BS_OW_OP,
+               (uint32_t)(0x80 - (int)weights_zero_point));
+   } else {
+      EMIT(REG_DPU_BS_OW_OP, DPU_BS_OW_OP_OW_OP(0x80 - weights_zero_point));
+   }
 
    /* RK356x streams never write WDMA_SIZE_0/1 (0x4058/0x405c). */
    if (!rk356x) {
