@@ -513,66 +513,83 @@ rkt_ml_subgraph_create(struct pipe_ml_device *pdevice,
    return &subgraph->base;
 }
 
+static void
+add_handle(struct util_dynarray *list, uint32_t handle)
+{
+   util_dynarray_foreach (list, uint32_t, h)
+      if (*h == handle)
+         return;
+   util_dynarray_append(list, handle);
+}
+
 /*
- * Submit one job per operation whose tasks the NPU runs as one chain: they
- * are linked in their streams by compile_operation(). Operations are not
- * chained to each other: run back to back, the next operation's units
- * start before the previous one's DPU has written all of its output (seen
- * as small errors from the second layer of MobileNetV1 on). Returns false
- * if the kernel does not take the flag, after which the task-by-task path
- * is used for good.
+ * Submit the whole graph as one job. The tasks of an operation run as one
+ * chain on the NPU (linked by compile_operation()); every operation after
+ * the first starts with DRM_ROCKET_TASK_CHAIN_BREAK, because chained back
+ * to back the next operation's units start before the previous DPU has
+ * written all of its output. The kernel starts each chain from its
+ * interrupt handler, with no scheduler round trip between operations.
+ * Returns false if the kernel does not take the flag, after which the
+ * task-by-task path is used for good.
  */
 static bool
 submit_chained(struct rkt_ml_subgraph *subgraph, struct rkt_screen *screen)
 {
-   unsigned num_ops =
-      util_dynarray_num_elements(&subgraph->operations, struct rkt_operation);
-   struct drm_rocket_job *jobs = calloc(num_ops, sizeof(*jobs));
-   uint32_t *handles = calloc(num_ops * 3, sizeof(uint32_t));
-   unsigned total_tasks = 0;
+   struct util_dynarray tasks = UTIL_DYNARRAY_INIT;
+   struct util_dynarray in = UTIL_DYNARRAY_INIT;
+   struct util_dynarray out = UTIL_DYNARRAY_INIT;
 
+   /*
+    * Every tensor an operation writes is an output of the job; only the
+    * tensors no operation of the graph writes are inputs. A buffer must
+    * not be on both lists: the kernel locks each reservation once.
+    */
    util_dynarray_foreach (&subgraph->operations, struct rkt_operation, op)
-      total_tasks += util_dynarray_num_elements(&op->tasks, struct split_task);
-
-   struct drm_rocket_task *tasks = calloc(total_tasks, sizeof(*tasks));
-   unsigned j = 0, t = 0;
+      add_handle(&out, rkt_get_tensor(subgraph, op->output_index)->handle);
 
    util_dynarray_foreach (&subgraph->operations, struct rkt_operation, op) {
-      uint32_t *h = &handles[j * 3];
-      unsigned n_in = 0;
-
-      h[n_in++] = rkt_get_tensor(subgraph, op->input_index)->handle;
-      if (op->add_tensor != -1)
-         h[n_in++] = rkt_get_tensor(subgraph, op->add_tensor)->handle;
-      h[2] = rkt_get_tensor(subgraph, op->output_index)->handle;
-
-      jobs[j].tasks = (uint64_t)(uintptr_t)&tasks[t];
-      util_dynarray_foreach (&op->tasks, struct split_task, task) {
-         tasks[t].regcmd = task->regcfg_addr;
-         tasks[t].regcmd_count = task->regcfg_amount;
-         t++;
+      int reads[2] = { op->input_index, op->add_tensor };
+      for (unsigned r = 0; r < 2; r++) {
+         if (reads[r] == -1 || find_producer(subgraph, reads[r]))
+            continue;
+         add_handle(&in, rkt_get_tensor(subgraph, reads[r])->handle);
       }
-      jobs[j].task_count = util_dynarray_num_elements(&op->tasks, struct split_task);
-      jobs[j].task_struct_size = sizeof(struct drm_rocket_task);
-      jobs[j].in_bo_handles = (uint64_t)(uintptr_t)h;
-      jobs[j].in_bo_handle_count = n_in;
-      jobs[j].out_bo_handles = (uint64_t)(uintptr_t)&h[2];
-      jobs[j].out_bo_handle_count = 1;
-      j++;
+
+      bool first = true;
+      util_dynarray_foreach (&op->tasks, struct split_task, task) {
+         struct drm_rocket_task t = {
+            .regcmd = task->regcfg_addr,
+            .regcmd_count = task->regcfg_amount,
+            .flags = first && util_dynarray_num_elements(&tasks,
+                                                         struct drm_rocket_task)
+                        ? DRM_ROCKET_TASK_CHAIN_BREAK : 0,
+         };
+         util_dynarray_append(&tasks, t);
+         first = false;
+      }
    }
 
+   struct drm_rocket_job job = {
+      .tasks = (uint64_t)(uintptr_t)util_dynarray_begin(&tasks),
+      .in_bo_handles = (uint64_t)(uintptr_t)util_dynarray_begin(&in),
+      .out_bo_handles = (uint64_t)(uintptr_t)util_dynarray_begin(&out),
+      .task_count = util_dynarray_num_elements(&tasks, struct drm_rocket_task),
+      .task_struct_size = sizeof(struct drm_rocket_task),
+      .in_bo_handle_count = util_dynarray_num_elements(&in, uint32_t),
+      .out_bo_handle_count = util_dynarray_num_elements(&out, uint32_t),
+   };
    struct drm_rocket_submit submit = {
-      .jobs = (uint64_t)(uintptr_t)jobs,
-      .job_count = num_ops,
-      .job_struct_size = sizeof(struct drm_rocket_job),
+      .jobs = (uint64_t)(uintptr_t)&job,
+      .job_count = 1,
+      .job_struct_size = sizeof(job),
       .flags = DRM_ROCKET_SUBMIT_CHAIN_TASKS,
    };
 
    int ret = drmIoctl(screen->fd, DRM_IOCTL_ROCKET_SUBMIT, &submit);
 
-   free(jobs);
-   free(handles);
-   free(tasks);
+   util_dynarray_fini(&tasks);
+   util_dynarray_fini(&in);
+   util_dynarray_fini(&out);
 
    if (ret) {
       DBG("chained submit refused (%d), submitting task by task\n", errno);

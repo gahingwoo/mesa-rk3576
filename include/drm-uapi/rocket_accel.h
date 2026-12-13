@@ -84,6 +84,12 @@ struct drm_rocket_task {
 
 	/** Input: Number of commands in the register command buffer */
 	__u32 regcmd_count;
+
+	/** Input: DRM_ROCKET_TASK_* flags; read when task_struct_size covers it. */
+	__u32 flags;
+
+	/** Reserved, must be zero. */
+	__u32 reserved;
 };
 
 /**
@@ -141,6 +147,12 @@ struct drm_rocket_submit {
  * kernels or NPUs without support.
  */
 #define DRM_ROCKET_SUBMIT_CHAIN_TASKS (1 << 0)
+
+/*
+ * With DRM_ROCKET_SUBMIT_CHAIN_TASKS: this task starts a new chain, after
+ * the previous one has finished.
+ */
+#define DRM_ROCKET_TASK_CHAIN_BREAK (1 << 0)
 
 #if defined(__cplusplus)
 }
