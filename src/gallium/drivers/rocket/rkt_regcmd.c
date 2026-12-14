@@ -2148,7 +2148,7 @@ fill_regcmd_rk3576_ew(struct rkt_ml_subgraph *subgraph,
     * 15 + ms - e. ROCKET_EW_MAIN_SHIFT=14 is the vendor's form.
     */
    double t = operation->add_scale / operation->input_scale;
-   unsigned ms = rkt_env_u32("ROCKET_EW_MAIN_SHIFT", 0);
+   unsigned ms = rkt_env_u32("ROCKET_EW_MAIN_SHIFT", 14);
    uint32_t ew_shift = 31 - ms;
    while (ew_shift > 0 &&
           lround(t * ldexp(1.0, (int)(ms + ew_shift))) > 0x7fff)
@@ -2168,8 +2168,12 @@ fill_regcmd_rk3576_ew(struct rkt_ml_subgraph *subgraph,
       e++;
    }
    uint32_t out_shift = (uint32_t)(15 + (int)ms - e);
+   /* The main operand's zero point is applied by the BRDMA record at
+    * 0x5024 (rkt_ml.c), so the output offset is z_out alone, as the vendor
+    * writes it. ROCKET_EW_MAINZP_OUT=1 folds it here instead (with the
+    * record's offset then zero, which this does not change: a control). */
    int out_offset = z_out;
-   if (!getenv("ROCKET_EW_NO_MAINZP"))
+   if (getenv("ROCKET_EW_MAINZP_OUT"))
       out_offset = (int)lround(z_out - z_main * r);
 
    if (getenv("ROCKET_EW_DEBUG"))
@@ -2241,7 +2245,10 @@ fill_regcmd_rk3576_ew(struct rkt_ml_subgraph *subgraph,
    R_RDMA(0x5014, c - 1);
    R_RDMA(0x5018, main_addr);
    R_RDMA(0x501c, 0x0000001a);
-   for (uint32_t reg = 0x5020; reg <= 0x5030; reg += 4)
+   R_RDMA(0x5020, 0x00000000);
+   R_RDMA(0x5024, operation->biases ?
+                  rkt_resource(operation->biases)->phys_addr : 0);
+   for (uint32_t reg = 0x5028; reg <= 0x5030; reg += 4)
       R_RDMA(reg, 0x00000000);
    R_RDMA(0x5034, 0x40000044);
    R_RDMA(0x5038, ew_addr);

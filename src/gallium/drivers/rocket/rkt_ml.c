@@ -731,7 +731,7 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
          break;
       case PIPE_ML_OPERATION_TYPE_ADD:
          if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576 &&
-             !getenv("ROCKET_EW_STANDALONE")) {
+             getenv("ROCKET_EW_FUSED")) {
             lower_add_rk3576(subgraph, &poperations[i], &operation);
             util_dynarray_append(&subgraph->operations, struct rkt_operation,
                                  operation);
@@ -739,7 +739,7 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
          }
          if (rkt_screen(subgraph->base.context->screen)->soc == RKT_SOC_RK3576) {
             /*
-             * ROCKET_EW_STANDALONE=1: its own task: the RK3576 conv emitter has no element-wise stage
+             * Its own task, as the vendor runs it: the RK3576 conv emitter has no element-wise stage
              * to fuse into. The operand with the smaller scale goes through
              * the element-wise conversion, so its multiplier relative to the
              * main operand is at most one. ROCKET_EW_SWAP=1 swaps them.
@@ -771,6 +771,27 @@ rkt_ml_subgraph_create(struct pipe_context *pcontext,
             operation.output_channels = to->dims[3];
             operation.output_zero_point = to->zero_point;
             operation.output_scale = to->scale;
+            /*
+             * The main operand's own conversion, which the BRDMA reads from
+             * 0x5024 (501c = 0x1a). Captured from the vendor runtime on the
+             * TaishanPi 3M (board r570, rknpu through Kiln, mainline kernel):
+             * a 64 byte record holding -z_main as an int32 at +0 and +16 and
+             * 2^14 as an int16 at +32. That is the main operand's zero point
+             * and the 2^14 the conversion below assumes, which rounds 554-560
+             * could not find in any register because it is not one.
+             */
+            {
+               uint8_t rec[64] = {0};
+               int32_t a = -((int)tm->zero_point - 0x80);
+               uint16_t c = 0x4000;
+               memcpy(rec + 0, &a, 4);
+               memcpy(rec + 16, &a, 4);
+               memcpy(rec + 32, &c, 2);
+               struct pipe_context *pc = subgraph->base.context;
+               operation.biases = pipe_buffer_create(pc->screen, 0,
+                                                     PIPE_USAGE_DEFAULT, 64);
+               pipe_buffer_write(pc, operation.biases, 0, 64, rec);
+            }
             util_dynarray_init(&operation.tasks, NULL);
             util_dynarray_append(&subgraph->operations, struct rkt_operation,
                                  operation);
