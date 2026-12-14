@@ -604,15 +604,16 @@ rkt_ml_operation_supported(struct pipe_context *pcontext,
        */
       /*
        * Round 553 wrote that stage as its own task (fill_regcmd_rk3576_ew),
-       * the way the vendor's toolkit emits it. Its element-wise operand is
-       * read and rescaled exactly (rounds 554-557: fitted 0.6385 against
-       * 0.6383), but the main operand never reaches the sum, at every
-       * address, mode word and enable tried (rounds 554-560). Until it does
-       * the add stays on the CPU; ROCKET_RK3576_ADD=1 runs the task.
+       * the way the vendor's toolkit emits it, and round 571 made it right
+       * with the main operand's conversion record the vendor runtime keeps
+       * at 0x5024: MobileNet V2 top-1 653 as the CPU, largest difference 3,
+       * 6.4 ms against 8.7 with the adds on the CPU. ROCKET_RK3576_ADD=0
+       * declines it, the control. A tensor of four channels or fewer, which
+       * the RK3576 keeps tight rather than in atoms, stays on the CPU.
        */
       if (rkt_screen(pcontext->screen)->soc == RKT_SOC_RK3576) {
          const char *ra = getenv("ROCKET_RK3576_ADD");
-         if (!(ra && !strcmp(ra, "1")) ||
+         if ((ra && !strcmp(ra, "0")) ||
              operation->output_tensors[0]->dims[3] <= 4)
             supported = false;
       }
