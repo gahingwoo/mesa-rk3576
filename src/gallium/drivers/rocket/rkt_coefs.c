@@ -38,7 +38,15 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
 
    rsc =
       pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT, weights_size);
+   if (!rsc)
+      return NULL;
    weights_out = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
+   if (!weights_out) {
+      pipe_resource_reference(&rsc, NULL);
+      return NULL;
+   }
+
+   const unsigned offset = poperation->conv.weight_tensor->scales ? 0 : 0x80;
 
    unsigned input_channel_groups = WEIGHT_ATOMIC_SIZE;
    /*
@@ -78,9 +86,7 @@ rkt_fill_weights(struct rkt_ml_subgraph *subgraph,
                               zero_point - 0x80; /* TODO: Why is the blob converting to
                                                     signed? It should be unsigned. */
                      } else
-                        weights_out[n++] = weights_in[oc][x][y][ic] -
-                                           0x80; /* TODO: Why is the blob converting to
-                                                    signed? It should be unsigned. */
+                        weights_out[n++] = weights_in[oc][x][y][ic] - offset;
                   }
                }
             }
@@ -132,10 +138,41 @@ calculate_bias_correction(struct rkt_ml_subgraph *subgraph,
    return correction;
 }
 
+/* RK356x BS fetches one 32-byte record for four output channels:
+ * four int32 biases, eight reserved bytes and four int16 multipliers.
+ */
+struct rkt_bs_record {
+   int32_t bias[4];
+   uint32_t reserved[2];
+   int16_t multiplier[4];
+};
+
+static void
+fill_bs_records(const struct pipe_ml_operation *op, float max_scale,
+                struct rkt_bs_record *records)
+{
+   const struct pipe_tensor *w = op->conv.weight_tensor;
+   const int8_t *weights = (const int8_t *)w->data;
+   const int32_t *bias = (const int32_t *)op->conv.bias_tensor->data;
+   unsigned taps = w->dims[1] * w->dims[2] * w->dims[3];
+
+   STATIC_ASSERT(sizeof(*records) == 32);
+   memset(records, 0, w->num_scales / 4 * sizeof(*records));
+   for (unsigned c = 0; c < w->num_scales; ++c) {
+      int32_t sum = 0;
+      for (unsigned i = 0; i < taps; ++i)
+         sum += weights[c * taps + i];
+
+      records[c / 4].bias[c % 4] = bias[c] - op->input_tensors[0]->zero_point * sum;
+      double mul = (1 << RKT_BS_SHIFT) * (double)w->scales[c] / max_scale;
+      records[c / 4].multiplier[c % 4] = (int16_t)(mul + 0.5);
+   }
+}
+
 struct pipe_resource *
 rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
                 const struct pipe_ml_operation *poperation,
-                unsigned *truncate_bits)
+                struct rkt_operation *operation)
 {
    struct pipe_context *pcontext = subgraph->context;
    unsigned output_channels = poperation->output_tensors[0]->dims[3];
@@ -146,9 +183,23 @@ rkt_fill_biases(struct rkt_ml_subgraph *subgraph,
    struct pipe_resource *rsc;
    uint32_t *biases;
 
-   rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT,
-                            output_channels * sizeof(uint32_t));
+   unsigned *truncate_bits = &operation->truncate_bits;
+   unsigned bytes = operation->per_channel ? output_channels / 4 * sizeof(struct rkt_bs_record)
+                                           : output_channels * sizeof(uint32_t);
+   rsc = pipe_buffer_create(pcontext->screen, 0, PIPE_USAGE_DEFAULT, bytes);
+   if (!rsc)
+      return NULL;
    biases = pipe_buffer_map(pcontext, rsc, PIPE_MAP_WRITE, &transfer_out);
+   if (!biases) {
+      pipe_resource_reference(&rsc, NULL);
+      return NULL;
+   }
+
+   if (operation->per_channel) {
+      fill_bs_records(poperation, operation->weights_scale, (void *)biases);
+      pipe_buffer_unmap(pcontext, transfer_out);
+      return rsc;
+   }
 
    // DBG("weight_scale %x\n",
    // fui(poperation->conv.weight_tensor->scale));

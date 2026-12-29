@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
+
 #include "rkt_regcmd.h"
 #include "rkt_ml.h"
 #include "rkt_registers.h"
@@ -358,7 +360,9 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    }
 
    EMIT(REG_DPU_FEATURE_MODE_CFG, feat_mode_cfg);
-   EMIT(REG_DPU_DATA_FORMAT, 0);
+   const bool pc = operation->per_channel;
+   EMIT(REG_DPU_DATA_FORMAT,
+        pc ? DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(RKT_BS_SHIFT) : 0);
    EMIT(REG_DPU_OFFSET_PEND, 0);
    EMIT(REG_DPU_DST_BASE_ADDR,
         rkt_get_tensor(subgraph, operation->output_index)->phys_addr +
@@ -382,14 +386,16 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
        */
       EMIT(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_SRC(1) |
                               DPU_BS_CFG_BS_RELU_BYPASS(1) |
-                              DPU_BS_CFG_BS_MUL_BYPASS(1) | (1 << 3));
+                              DPU_BS_CFG_BS_MUL_BYPASS(!pc) | (1 << 3));
    } else {
       EMIT(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_ALGO(2) | DPU_BS_CFG_BS_ALU_SRC(1) |
                               DPU_BS_CFG_BS_RELU_BYPASS(1) |
                               DPU_BS_CFG_BS_MUL_BYPASS(1));
    }
    EMIT(REG_DPU_BS_ALU_CFG, 0);
-   EMIT(REG_DPU_BS_MUL_CFG, 0);
+   EMIT(REG_DPU_BS_MUL_CFG, pc ? DPU_BS_MUL_CFG_BS_MUL_SRC(1) |
+                                   DPU_BS_MUL_CFG_BS_MUL_SHIFT_VALUE(RKT_BS_SHIFT)
+                               : 0);
    EMIT(REG_DPU_BS_RELUX_CMP_VALUE, 0);
 
    if (operation->depthwise) {
@@ -399,7 +405,8 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    } else {
       EMIT(REG_DPU_BS_OW_CFG, DPU_BS_OW_CFG_SIZE_E_2(1) |
                                  DPU_BS_OW_CFG_SIZE_E_1(1) |
-                                 DPU_BS_OW_CFG_SIZE_E_0(1));
+                                 DPU_BS_OW_CFG_SIZE_E_0(1) |
+                                 DPU_BS_OW_CFG_OW_SRC(pc));
    }
 
    if (rk356x) {
@@ -477,21 +484,37 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
       EMIT(REG_DPU_EW_RELUX_CMP_VALUE, 0);
       EMIT(REG_DPU_OUT_CVT_OFFSET, offset);
 
-      float conv_scale =
-         (task->input_scale * task->weights_scale) / task->output_scale;
-      // DBG("conv_scale %f\n", conv_scale);
-      uint32_t scale_bits = fui(conv_scale);
-      /* Taken from
-       * https://github.com/pytorch/QNNPACK/blob/master/src/qnnpack/requantization.h#L130
-       */
-      unsigned shift = 127 + 31 - 32 - (scale_bits >> 23) + 16;
+      unsigned scale, shift;
+      if (pc) {
+         /* BS already applied w[c] / max(w). Round the remaining common
+          * scale to a 15-bit significand, carrying into the exponent.
+          */
+         double ratio =
+            (double)task->input_scale * task->weights_scale / task->output_scale;
+         int exponent;
+         scale = (unsigned)(frexp(ratio, &exponent) * 32768.0 + 0.5);
+         if (scale == 32768) {
+            scale >>= 1;
+            ++exponent;
+         }
+         shift = 16 - exponent;
+      } else {
+         float conv_scale =
+            (task->input_scale * task->weights_scale) / task->output_scale;
+         // DBG("conv_scale %f\n", conv_scale);
+         uint32_t scale_bits = fui(conv_scale);
+         /* Taken from
+          * https://github.com/pytorch/QNNPACK/blob/master/src/qnnpack/requantization.h#L130
+          */
+         shift = 127 + 31 - 32 - (scale_bits >> 23) + 16;
 
-      if (operation->truncate_bits > 0)
-         shift--;
+         if (operation->truncate_bits > 0)
+            shift--;
 
-      unsigned scale = ((scale_bits >> 9) & 0x7fff) + 1;
-      if (scale < 1 << 14)
-         scale |= 1 << 14;
+         scale = ((scale_bits >> 9) & 0x7fff) + 1;
+         if (scale < 1 << 14)
+            scale |= 1 << 14;
+      }
 
       EMIT(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(scale));
       EMIT(REG_DPU_OUT_CVT_SHIFT, DPU_OUT_CVT_SHIFT_OUT_CVT_SHIFT(shift - 1));
@@ -534,7 +557,8 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
       EMIT(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR, 0);
    }
 
-   EMIT(REG_DPU_RDMA_RDMA_BRDMA_CFG, DPU_RDMA_RDMA_BRDMA_CFG_BRDMA_DATA_USE(1));
+   EMIT(REG_DPU_RDMA_RDMA_BRDMA_CFG,
+        DPU_RDMA_RDMA_BRDMA_CFG_BRDMA_DATA_USE(pc ? 7 : 1));
    EMIT(REG_DPU_RDMA_RDMA_BS_BASE_ADDR,
         rkt_resource(operation->biases)->phys_addr);
    /*
@@ -547,7 +571,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
     */
    if (rk356x)
       emit_raw(regs, DPU_RDMA | 0x1, 0x5024,
-               DIV_ROUND_UP(task->output_channels * 4, 8) - 1);
+               DIV_ROUND_UP(task->output_channels * (pc ? 8 : 4), 8) - 1);
    /*
     * RK356x: the vendor writes NRDMA_CFG = 1 and zeroes 0x5030 and 0x503c
     * (no RK3588 register there) in every convolution.

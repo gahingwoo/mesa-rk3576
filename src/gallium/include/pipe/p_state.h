@@ -1055,6 +1055,9 @@ struct pipe_tensor {
     * Scales used to quantize this tensor, per-axis quantization.
     */
    float *scales;
+   /** Number of entries in both per-axis arrays, and axis before rank padding. */
+   unsigned num_scales;
+   int quantized_dimension;
    /**
     * Zero-point used to quantize this tensor, per-tensor quantization.
     */

@@ -867,11 +867,22 @@ fill_tensor(struct teflon_delegate *delegate, TfLiteContext *tf_context, struct 
 
    if (tf_tensor.quantization.type == kTfLiteAffineQuantization) {
       const TfLiteAffineQuantization *quant = (const TfLiteAffineQuantization *)tf_tensor.quantization.params;
+      if (!quant || !quant->scale || !quant->zero_point ||
+          quant->scale->size < 1 || quant->zero_point->size < 1)
+         return;
+
       tensor->scale = quant->scale->data[0];
       tensor->zero_point = quant->zero_point->data[0];
 
       /* Handle per-channel quantization */
       if (quant->scale->size > 1 && !all_scales_equal(quant)) {
+         /* Only advertise a usable count if the zero points can be
+          * broadcast or copied without guessing missing values.
+          */
+         tensor->quantized_dimension = quant->quantized_dimension;
+         if (quant->zero_point->size == 1 || quant->zero_point->size == quant->scale->size)
+            tensor->num_scales = quant->scale->size;
+
          tensor->scales = calloc(quant->scale->size, sizeof(*tensor->scales));
          memcpy(tensor->scales, quant->scale->data, quant->scale->size * sizeof(*tensor->scales));
 

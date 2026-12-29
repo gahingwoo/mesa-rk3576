@@ -9,6 +9,7 @@
 #include "util/u_inlines.h"
 
 #include <errno.h>
+#include <math.h>
 #include <string.h>
 #include <xf86drm.h>
 
@@ -241,9 +242,22 @@ lower_convolution(struct rkt_ml_subgraph *subgraph,
    operation->weights_zero_point = poperation->conv.weight_tensor->zero_point;
    operation->weights_scale = poperation->conv.weight_tensor->scale;
 
+   const struct pipe_tensor *w = poperation->conv.weight_tensor;
+   operation->per_channel = w->scales != NULL;
+   if (operation->per_channel) {
+      /* The pad and offset registers are programmed from unsigned zero
+       * points. The activations and weights themselves are already signed.
+       */
+      operation->input_zero_point += 128;
+      operation->output_zero_point += 128;
+      operation->weights_zero_point = 128;
+      for (unsigned i = 0; i < w->num_scales; ++i)
+         operation->weights_scale = MAX2(operation->weights_scale, w->scales[i]);
+   }
+
    operation->weights = rkt_fill_weights(subgraph, poperation);
    operation->biases =
-      rkt_fill_biases(subgraph, poperation, &operation->truncate_bits);
+      rkt_fill_biases(subgraph, poperation, operation);
 }
 
 static struct rkt_operation *
@@ -303,11 +317,79 @@ count_tensors(const struct pipe_ml_operation *poperations,
 static bool
 tensor_quantization_supported(struct pipe_tensor *tensor)
 {
-   /*
-    * Per-axis quantization not supported, for details see:
-    * https://ai.google.dev/edge/litert/models/quantization_spec#per-axis_vs_per-tensor
-    */
    return tensor->scales == NULL && tensor->zero_points == NULL;
+}
+
+static bool
+signed_activation(const struct pipe_tensor *t)
+{
+   return t->rank == 4 && t->dims[0] == 1 && t->is_signed &&
+          t->type_size == 1 && !t->scales && !t->zero_points &&
+          t->scale > 0 && isfinite(t->scale) &&
+          t->zero_point >= INT8_MIN && t->zero_point <= INT8_MAX;
+}
+
+static bool
+per_channel_supported(const struct pipe_ml_operation *op)
+{
+   const struct pipe_tensor *x = op->input_tensors[0];
+   const struct pipe_tensor *y = op->output_tensors[0];
+   const struct pipe_tensor *w = op->conv.weight_tensor;
+   const struct pipe_tensor *b = op->conv.bias_tensor;
+   if (x->is_constant || !signed_activation(x) || !signed_activation(y) ||
+       op->conv.depthwise || op->conv.relu ||
+       op->conv.stride_x != 1 || op->conv.stride_y != 1 ||
+       op->conv.dilation_width_factor != 1 || op->conv.dilation_height_factor != 1)
+      return false;
+
+   /* Start with ungrouped OHWI filters and complete kernel groups. Keep
+    * the input and weights within the unsplit RK356x path.
+    */
+   unsigned ic = x->dims[3], oc = y->dims[3], k = w->dims[1];
+   if (w->rank != 4 || w->dims[0] != oc || w->dims[2] != k || w->dims[3] != ic ||
+       (k != 1 && k != 3) || !ic || (ic != 16 && ic % 32) ||
+       !oc || oc % ATOMIC_K_SIZE || ic > 128 || oc > 128 ||
+       x->dims[1] < k || x->dims[1] > 64 || x->dims[1] % 2 ||
+       x->dims[1] != x->dims[2] ||
+       x->dims[1] != y->dims[1] || x->dims[2] != y->dims[2] ||
+       op->conv.padding_top != k / 2 || op->conv.padding_bottom != k / 2 ||
+       op->conv.padding_left != k / 2 || op->conv.padding_right != k / 2)
+      return false;
+
+   unsigned taps = k * k * ic;
+   /* As in rkt_split_tasks, round each row and reserve an extra weight bank. */
+   unsigned row = DIV_ROUND_UP(x->dims[1] * ic, CBUF_ENTRY_SIZE);
+   unsigned banks = DIV_ROUND_UP(row * x->dims[2], CBUF_ENTRIES_PER_BANK);
+   if (banks + DIV_ROUND_UP(taps * oc, CBUF_BANK_SIZE) + 1 > CBUF_BANKS_RK356X)
+      return false;
+
+   if (!b || b->rank != 1 || b->dims[3] != oc ||
+       !w->is_constant || !w->data || !w->is_signed || w->type_size != 1 ||
+       !b->is_constant || !b->data || !b->is_signed || b->type_size != 4 ||
+       !w->zero_points || !b->scales || !b->zero_points ||
+       w->num_scales != oc || b->num_scales != oc ||
+       w->quantized_dimension != 0 || b->quantized_dimension != 0)
+      return false;
+
+   float lo = w->scales[0], hi = lo;
+   const int32_t *bias = (const int32_t *)b->data;
+   for (unsigned i = 0; i < oc; ++i) {
+      double expected = (double)x->scale * w->scales[i];
+      if (w->zero_points[i] || b->zero_points[i] ||
+          !(w->scales[i] > 0) || !isfinite(w->scales[i]) ||
+          !(fabs(b->scales[i] - expected) <= expected * 1e-5) ||
+          llabs(bias[i]) + taps * 255 * 128 > INT32_MAX)
+         return false;
+      lo = MIN2(lo, w->scales[i]);
+      hi = MAX2(hi, w->scales[i]);
+   }
+
+   /* A positive Q14 multiplier per channel and a shared 15-bit
+    * significand with at most 31 bits of output right shift.
+    */
+   double ratio = (double)x->scale * hi / y->scale;
+   return (double)lo * (1 << RKT_BS_SHIFT) >= 0.5 * hi &&
+          ratio >= 0x1p-16 && ratio < 1.0;
 }
 
 bool
@@ -316,6 +398,16 @@ rkt_ml_operation_supported(struct pipe_ml_device *pdevice,
 {
    bool supported = false;
 
+   /* A shared activation must have one representation across a partition.
+    * Only per-channel Conv2D below accepts signed RK356x activations. The
+    * other paths (including ADD fusion) use unsigned zero points.
+    */
+   if (rkt_ml_device_screen(pdevice)->soc == RKT_SOC_RK356X &&
+       operation->input_count && operation->input_tensors[0]->is_signed &&
+       (operation->type != PIPE_ML_OPERATION_TYPE_CONVOLUTION ||
+        !operation->conv.weight_tensor->scales))
+      return false;
+
    switch (operation->type) {
    case PIPE_ML_OPERATION_TYPE_CONVOLUTION: {
       struct pipe_tensor *input_tensor = operation->input_tensors[0];
@@ -323,7 +415,10 @@ rkt_ml_operation_supported(struct pipe_ml_device *pdevice,
       struct pipe_tensor *bias_tensor = operation->conv.bias_tensor;
       struct pipe_tensor *output_tensor = operation->output_tensors[0];
 
-      // Dilation, per-axis quantization and missing biases not yet implemented
+      if (weight_tensor->scales)
+         return rkt_ml_device_screen(pdevice)->soc == RKT_SOC_RK356X &&
+                per_channel_supported(operation);
+
       if (bias_tensor &&
           tensor_quantization_supported(input_tensor) &&
           tensor_quantization_supported(weight_tensor) &&
@@ -399,8 +494,18 @@ rkt_ml_subgraph_create(struct pipe_ml_device *pdevice,
 
       switch (poperations[i].type) {
       case PIPE_ML_OPERATION_TYPE_CONVOLUTION:
+         /* Teflon may recreate a partition after a shape change. */
+         if (poperations[i].conv.weight_tensor->scales &&
+             !rkt_ml_operation_supported(pdevice, &poperations[i])) {
+            rkt_ml_subgraph_destroy(pdevice, &subgraph->base);
+            return NULL;
+         }
          lower_convolution(subgraph, &poperations[i], &operation);
          util_dynarray_append(&subgraph->operations, operation);
+         if (!operation.weights || !operation.biases) {
+            rkt_ml_subgraph_destroy(pdevice, &subgraph->base);
+            return NULL;
+         }
          break;
       case PIPE_ML_OPERATION_TYPE_POOLING: {
          /* Average pooling is implemented as a depthwise convolution whose
@@ -456,6 +561,10 @@ rkt_ml_subgraph_create(struct pipe_ml_device *pdevice,
 
          free(weights);
          free(biases);
+         if (!operation.weights || !operation.biases) {
+            rkt_ml_subgraph_destroy(pdevice, &subgraph->base);
+            return NULL;
+         }
          break;
       }
       case PIPE_ML_OPERATION_TYPE_ADD: {
@@ -683,7 +792,7 @@ rkt_ml_subgraph_invoke(struct pipe_context *pcontext,
                if (nc == c2) {
                   for (unsigned p = 0; p < npx; p++, dst += c2, s += input_channels)
                      for (unsigned c = 0; c < c2; c++)
-                        dst[c] = s[c] ^ 0x80;
+                        dst[c] = operation->per_channel ? s[c] : s[c] ^ 0x80;
                } else if (c2 == 8) {
                   /* An RGB image on RK356x: one 8-byte store per pixel. */
                   uint64_t padw = 0x0101010101010101ull * pad;
@@ -860,7 +969,8 @@ rkt_ml_subgraph_read_outputs(struct pipe_context *pcontext,
                unsigned c = oc % c2;
                unsigned g = oc / c2;
                unsigned px = g * surface_px + y * operation->output_width + x;
-               output_out[y][x][oc] = raw_output[px * c2 + c] + 0x80;
+               output_out[y][x][oc] = raw_output[px * c2 + c] +
+                                      (operation->per_channel ? 0 : 0x80);
             }
          }
       }
