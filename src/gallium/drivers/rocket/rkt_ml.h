@@ -19,6 +19,7 @@
 #define FEATURE_ATOMIC_SIZE   16
 #define WEIGHT_ATOMIC_SIZE    32
 #define ATOMIC_K_SIZE         16
+#define RKT_BS_SHIFT          14
 
 struct split_task {
    unsigned num;
@@ -79,6 +80,7 @@ struct rkt_operation {
    struct pipe_resource *biases;
 
    bool depthwise;
+   bool per_channel;
    bool reuse_weights_cbuf;
    unsigned truncate_bits;
    unsigned padding_top;
